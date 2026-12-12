@@ -7,14 +7,16 @@ Eingabe : computergenerierte Schwarz-Weiss-PDF (typ. 200 x 200 mm, ohne Graustuf
           optional auch SVG (Pfade; Text muss in Pfade konvertiert sein)
 Ausgabe : G-Code (G21 = mm, G90 = absolut), Stift wird pro Pfad genau einmal gezeichnet
 
-Abhaengigkeit fuer PDF:  python3 -m pip install pymupdf
-(SVG-Eingabe funktioniert ohne Zusatzpakete.)
+Abhaengigkeiten:         PyMuPDF (PDF) und NumPy (CENTERLINE), beide in uv.lock
+    uv sync --locked            # Umgebung exakt nach uv.lock anlegen/aktualisieren
+    uv run --locked pdf2gcode.py zeichnung.pdf
+(SVG-Eingabe ohne Text funktioniert ohne Zusatzpakete.)
 
 Beispiele:
-    python3 pdf2gcode.py zeichnung.pdf
-    python3 pdf2gcode.py zeichnung.pdf -o plot.gcode --preview
-    python3 pdf2gcode.py zeichnung.pdf --z-draw 0.2 --z-lift 2.5 --f-draw 1500
-    python3 pdf2gcode.py zeichnung.svg --hatch 0.8          # Flaechen schraffieren
+    uv run --locked pdf2gcode.py zeichnung.pdf
+    uv run --locked pdf2gcode.py zeichnung.pdf -o plot.gcode --preview
+    uv run --locked pdf2gcode.py zeichnung.pdf --z-draw 0.2 --z-lift 2.5 --f-draw 1500
+    uv run --locked pdf2gcode.py zeichnung.svg --hatch 0.8  # Flaechen schraffieren
 """
 
 from __future__ import annotations
@@ -64,6 +66,16 @@ OFFSET_X = 10.0  # linker Rand in mm (nur wenn CENTER_ON_BED = False)
 OFFSET_Y = 10.0  # vorderer Rand in mm (nur wenn CENTER_ON_BED = False)
 MIRROR_X = False  # horizontal spiegeln (fuer von hinten bedruckte Folien)
 ROTATE_DEG = 0  # 0 / 90 / 180 / 270 Grad drehen
+
+# --- Stiftbreite / Ein-Linien-Text -------------------------------------------
+PEN_WIDTH = 0.5  # physische Strichbreite der Stiftspitze (mm)
+CENTERLINE = True  # duenne Fuellungen (Buchstaben) als Mittellinie plotten
+# Der G-Code kennt keine Strichbreite: eine Bahn ist immer so breit wie die
+# Stiftspitze. PEN_WIDTH steuert die Vorschau und die Centerline-Erkennung.
+# Bei CENTERLINE wird eine gefuellte Form, deren Strichducke (2*Flaeche/Umfang)
+# hoechstens PEN_WIDTH betraegt, als Skelett/Mittellinie gezeichnet. Dadurch
+# faehrt der Stift bei Handschrift-Buchstaben nur EINMAL entlang des Strichs
+# statt aussen und innen an der Kontur entlang. Breite Fuellungen bleiben Umriss.
 
 # --- Pfadaufbereitung --------------------------------------------------------
 CURVE_TOLERANCE = 0.05  # max. Abweichung beim Abflachen von Kurven (mm)
@@ -721,6 +733,24 @@ class SvgReader:
         area_shape = tag in ("rect", "circle", "ellipse", "polygon")
         fill_polys: list[list[tuple[float, float]]] = []
 
+        # Duenne Fuellung (typisch: Handschrift-Buchstabe) -> EINE Mittellinie
+        # statt Umriss innen und aussen. Nur wenn der Stift die Strichbreite
+        # abdeckt; breite Fuellungen bleiben Umriss (oder werden schraffiert).
+        fill_possible = dark_fill and (
+            area_shape or fill_declared or any(closed for _, closed in subs)
+        )
+        if CENTERLINE and fill_possible and not dark_stroke:
+            all_polys = [
+                [mat_apply(ctm, p) for p in pts] for pts, _ in subs if len(pts) >= 3
+            ]
+            # Strichbreite auf dem Bett = Seiten-Strichbreite * SCALE
+            if all_polys and fill_ribbon_width(all_polys) * abs(SCALE) <= PEN_WIDTH:
+                even_odd = st.get("fill-rule", "").strip().lower() == "evenodd"
+                skel = centerline_paths(all_polys, even_odd)
+                if skel:
+                    self.paths.extend(skel)
+                    return
+
         for pts, closed in subs:
             if len(pts) < 2:
                 continue
@@ -874,6 +904,273 @@ def hatch_polygons(
             out.append(Polyline([unrot((xa, y)), unrot((xb, y))], closed=False))
         y += spacing
     return out
+
+
+# -----------------------------------------------------------------------------
+#  Ein-Linien-Text: duenne Fuellungen -> Skelett/Mittellinie
+# -----------------------------------------------------------------------------
+def _numpy():
+    try:
+        import numpy as np
+    except ImportError:
+        sys.exit(
+            "Fehler: numpy fehlt (wird fuer CENTERLINE benoetigt).\n"
+            "    uv sync --locked\n"
+            "  Oder mit --no-centerline die Kontur zeichnen."
+        )
+    return np
+
+
+def _polygon_area(pts: list[tuple[float, float]]) -> float:
+    return 0.5 * sum(
+        x1 * y2 - x2 * y1 for (x1, y1), (x2, y2) in zip(pts, pts[1:] + pts[:1])
+    )
+
+
+def fill_ribbon_width(polys: list[list[tuple[float, float]]]) -> float:
+    """Strichducke einer gefuellten Form abschaetzen (2*Flaeche/Umfang).
+
+    Fuer einen langen duennen Strich gilt Flaeche ~ Laenge*Breite und
+    Umfang ~ 2*Laenge, also 2*Flaeche/Umfang ~ Strichbreite.
+    """
+    area = 0.0
+    perim = 0.0
+    for pts in polys:
+        if len(pts) < 3:
+            continue
+        area += _polygon_area(pts)
+        perim += sum(math.dist(a, b) for a, b in zip(pts, pts[1:] + pts[:1]))
+    if perim <= 1e-9:
+        return float("inf")
+    return abs(2.0 * area / perim)
+
+
+def _rasterize_polygons(
+    polys: list[list[tuple[float, float]]],
+    x0: float,
+    y0: float,
+    res: float,
+    w: int,
+    h: int,
+    even_odd: bool,
+):
+    """Polygone in ein boolesches Raster fuellen (Nonzero- oder Even-Odd-Regel)."""
+    np = _numpy()
+    mask = np.zeros((h, w), dtype=bool)
+    rows: list[list[tuple[float, int]]] = [[] for _ in range(h)]
+    for poly in polys:
+        if len(poly) < 3:
+            continue
+        for i in range(len(poly)):
+            x1, y1 = poly[i]
+            x2, y2 = poly[(i + 1) % len(poly)]
+            if y1 == y2:
+                continue
+            ya, yb = (y1, y2) if y1 < y2 else (y2, y1)
+            r0 = max(0, int(math.ceil((ya - y0) / res - 0.5)))
+            r1 = min(h - 1, int(math.floor((yb - y0) / res - 0.5)))
+            if r1 < r0:
+                continue
+            direction = 1 if y2 > y1 else -1
+            for r in range(r0, r1 + 1):
+                y = y0 + (r + 0.5) * res
+                if ya <= y < yb:
+                    t = (y - y1) / (y2 - y1)
+                    rows[r].append((x1 + t * (x2 - x1), direction))
+
+    for r, hits in enumerate(rows):
+        if len(hits) < 2:
+            continue
+        hits.sort()
+        wind = 0
+        for i in range(len(hits) - 1):
+            wind += hits[i][1]
+            fill = (i % 2 == 0) if even_odd else (wind != 0)
+            if not fill:
+                continue
+            xa, xb = hits[i][0], hits[i + 1][0]
+            c0 = max(0, int(math.ceil((xa - x0) / res - 0.5)))
+            c1 = min(w - 1, int(math.floor((xb - x0) / res - 0.5)))
+            if c1 >= c0:
+                mask[r, c0 : c1 + 1] = True
+    return mask
+
+
+def _thin(mask):
+    """Zhang-Suen-Thinning (vektorisiert mit numpy) -> 1-Pixel-Skelett."""
+    np = _numpy()
+    img = np.pad(mask.astype(np.uint8), 1)
+    while True:
+        changed = False
+        for step in (0, 1):
+            n = np.roll(img, 1, 0)
+            s = np.roll(img, -1, 0)
+            e = np.roll(img, -1, 1)
+            w = np.roll(img, 1, 1)
+            ne = np.roll(n, -1, 1)
+            nw = np.roll(n, 1, 1)
+            se = np.roll(s, -1, 1)
+            sw = np.roll(s, 1, 1)
+            seq = (n, ne, e, se, s, sw, w, nw)
+            b = sum(seq)
+            a = sum((seq[i] == 0) & (seq[(i + 1) % 8] == 1) for i in range(8))
+            if step == 0:
+                keep = (
+                    (img == 1)
+                    & (b >= 2)
+                    & (b <= 6)
+                    & (a == 1)
+                    & (n * e * s == 0)
+                    & (e * s * w == 0)
+                )
+            else:
+                keep = (
+                    (img == 1)
+                    & (b >= 2)
+                    & (b <= 6)
+                    & (a == 1)
+                    & (n * e * w == 0)
+                    & (n * s * w == 0)
+                )
+            if keep.any():
+                img[keep] = 0
+                changed = True
+        if not changed:
+            break
+    return img[1:-1, 1:-1].astype(bool)
+
+
+def _vectorize_skeleton(skel, x0: float, y0: float, res: float) -> list[Polyline]:
+    """Skelettpixel zu Polylinien verbinden (8-Nachbarschaft, Sporne entfernen)."""
+    np = _numpy()
+    pix = {(int(r), int(c)) for r, c in np.argwhere(skel)}
+    if not pix:
+        return []
+
+    # Zusammenhangskomponenten; sehr kleine Komponenten werden zum Punkt.
+    unseen = set(pix)
+    comps: list[list[tuple[int, int]]] = []
+    while unseen:
+        p = unseen.pop()
+        comp = [p]
+        stack = [p]
+        while stack:
+            r, c = stack.pop()
+            for dr in (-1, 0, 1):
+                for dc in (-1, 0, 1):
+                    if dr == 0 and dc == 0:
+                        continue
+                    q = (r + dr, c + dc)
+                    if q in unseen:
+                        unseen.remove(q)
+                        comp.append(q)
+                        stack.append(q)
+        comps.append(comp)
+
+    dots: list[list[tuple[int, int]]] = []
+    big: set[tuple[int, int]] = set()
+    for comp in comps:
+        rs = [p[0] for p in comp]
+        cs = [p[1] for p in comp]
+        if len(comp) <= 2 or (max(rs) - min(rs) <= 2 and max(cs) - min(cs) <= 2):
+            dots.append(comp)
+        else:
+            big.update(comp)
+
+    dirs = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
+    nbr: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    for r, c in big:
+        ns = []
+        for dr, dc in dirs:
+            q = (r + dr, c + dc)
+            if q not in big:
+                continue
+            # Treppen-Diagonalen entfernen, sonst entstehen falsche Knoten.
+            if dr and dc and ((r + dr, c) in big or (r, c + dc) in big):
+                continue
+            ns.append(q)
+        nbr[(r, c)] = ns
+
+    visited: set[frozenset] = set()
+    raw: list[list[tuple[int, int]]] = []
+
+    def walk(start, nxt):
+        pts = [start, nxt]
+        visited.add(frozenset((start, nxt)))
+        prev, cur = start, nxt
+        while cur != start and len(nbr.get(cur, ())) == 2:
+            a, b = nbr[cur]
+            nxt2 = b if a == prev else a
+            edge = frozenset((cur, nxt2))
+            if edge in visited:
+                break
+            visited.add(edge)
+            pts.append(nxt2)
+            prev, cur = cur, nxt2
+        return pts
+
+    nodes = sorted(p for p, ns in nbr.items() if len(ns) != 2)
+    for p in nodes:
+        for q in nbr[p]:
+            if frozenset((p, q)) not in visited:
+                raw.append(walk(p, q))
+    # reine Ringe (alle Knoten haben Grad 2)
+    for p in sorted(big):
+        if len(nbr.get(p, ())) == 2:
+            for q in nbr[p]:
+                if frozenset((p, q)) not in visited:
+                    raw.append(walk(p, q))
+                    break
+
+    out: list[Polyline] = []
+    for path in raw:
+        raw_mm = [(x0 + (c + 0.5) * res, y0 + (r + 0.5) * res) for r, c in path]
+        length = sum(math.dist(a, b) for a, b in zip(raw_mm, raw_mm[1:]))
+        d0 = len(nbr.get(path[0], ()))
+        d1 = len(nbr.get(path[-1], ()))
+        if (d0 == 1 or d1 == 1) and length < max(0.15, res * 3):
+            continue  # kurzer Sporn
+        mm = _rdp(raw_mm, max(SIMPLIFY, res * 1.2))
+        if len(mm) < 2 or Polyline(mm).length < MIN_SEGMENT:
+            continue
+        closed = len(path) > 2 and path[0] == path[-1]
+        out.append(Polyline(mm, closed=closed))
+
+    # Punkte (i-Punkte, Satzzeichen) als kurzer Stich, damit sie nicht verschwinden.
+    dot_len = max(MIN_SEGMENT * 1.2, 0.06)
+    for comp in dots:
+        r = sum(p[0] for p in comp) / len(comp)
+        c = sum(p[1] for p in comp) / len(comp)
+        x = x0 + (c + 0.5) * res
+        y = y0 + (r + 0.5) * res
+        out.append(Polyline([(x - dot_len / 2, y), (x + dot_len / 2, y)]))
+    return out
+
+
+def centerline_paths(
+    polys: list[list[tuple[float, float]]], even_odd: bool = False
+) -> list[Polyline] | None:
+    """Mittellinie einer duennen gefuellten Form; None = nicht moeglich."""
+    pts_all = [p for poly in polys for p in poly]
+    if len(pts_all) < 3:
+        return None
+    xmin = min(p[0] for p in pts_all)
+    xmax = max(p[0] for p in pts_all)
+    ymin = min(p[1] for p in pts_all)
+    ymax = max(p[1] for p in pts_all)
+    res = min(0.03, max(PEN_WIDTH / 10.0, 0.01))
+    pad = 2.0 * res
+    w = int(math.ceil((xmax - xmin + 2.0 * pad) / res)) + 1
+    h = int(math.ceil((ymax - ymin + 2.0 * pad) / res)) + 1
+    if w < 3 or h < 3 or w * h > 3_000_000:
+        return None
+    mask = _rasterize_polygons(polys, xmin - pad, ymin - pad, res, w, h, even_odd)
+    if not mask.any():
+        return None
+    skel = _thin(mask)
+    if not skel.any():
+        return None
+    return _vectorize_skeleton(skel, xmin - pad, ymin - pad, res)
 
 
 # -----------------------------------------------------------------------------
@@ -1081,12 +1378,11 @@ def pdf_to_svg(pdf_path: str, page_no: int) -> tuple[str, int]:
     except ImportError:
         sys.exit(
             "Fehler: PyMuPDF fehlt (nur fuer PDF-Eingabe noetig).\n"
-            "  Installation in einer virtuellen Umgebung:\n"
-            "    python3 -m venv .venv\n"
-            "    .venv/bin/python -m pip install pymupdf\n"
-            "    .venv/bin/python pdf2gcode.py eingabe.pdf\n"
-            "  Oder mit uv ohne venv:\n"
-            "    uv run --with pymupdf pdf2gcode.py eingabe.pdf"
+            "  Im uv-Projekt (nutzt uv.lock):\n"
+            "    uv sync --locked\n"
+            "    uv run --locked pdf2gcode.py eingabe.pdf\n"
+            "  Ohne uv: PyMuPDF in der aktiven Python-Umgebung installieren\n"
+            "  (python3 -m pip install pymupdf) oder SVG-Eingabe verwenden."
         )
     with pymupdf.open(pdf_path) as doc:
         if page_no < 1 or page_no > doc.page_count:
@@ -1178,6 +1474,7 @@ def build_gcode(paths: list[Polyline], start: tuple[float, float], meta: dict) -
     L.append(
         f";  Params   : Z_DRAW={fmt(Z_DRAW)}  Z_LIFT={fmt(Z_LIFT)}"
         f"  F_DRAW={fmt(F_DRAW, 0)}  F_TRAVEL={fmt(F_TRAVEL, 0)}"
+        f"  PEN={fmt(PEN_WIDTH)}mm  CENTERLINE={'on' if CENTERLINE else 'off'}"
     )
     L.append(";  Notes    : pen is lifted before every travel move;")
     L.append(";             Z=0 is the paper surface, Z_DRAW touches the paper.")
@@ -1276,7 +1573,8 @@ def write_preview(
             for i, (x, y) in enumerate(pts)
         )
         parts.append(
-            f'<path d="{d}" fill="none" stroke="#111111" stroke-width="0.25" '
+            f'<path d="{d}" fill="none" stroke="#111111" '
+            f'stroke-width="{PEN_WIDTH:.3f}" '
             f'stroke-linecap="round" stroke-linejoin="round"/>'
         )
         pos = pts[-1]
@@ -1291,7 +1589,7 @@ def write_preview(
 def main(argv: list[str] | None = None) -> int:
     global Z_DRAW, Z_LIFT, Z_PARK, Z_FEED, F_DRAW, F_TRAVEL, SCALE, OFFSET_X, OFFSET_Y
     global CENTER_ON_BED, HATCH, SIMPLIFY, ORDER, ALLOW_OUT_OF_BOUNDS, MIRROR_X, ROTATE_DEG
-    global HOME_CMD, PARK, HATCH_SPACING, DASHES, MOTORS_OFF
+    global HOME_CMD, PARK, HATCH_SPACING, DASHES, MOTORS_OFF, PEN_WIDTH, CENTERLINE
 
     ap = argparse.ArgumentParser(
         description="PDF/SVG -> G-Code fuer Stiftplotter (Marlin, Ender 5 Pro). "
@@ -1349,6 +1647,25 @@ def main(argv: list[str] | None = None) -> int:
         help="alle Linien durchgezogen zeichnen",
     )
     ap.set_defaults(dashes=None)
+    ap.add_argument(
+        "--pen-width",
+        type=float,
+        metavar="MM",
+        help="physische Stiftbreite (Centerline-Erkennung + Vorschau)",
+    )
+    ap.add_argument(
+        "--centerline",
+        dest="centerline",
+        action="store_true",
+        help="duenne Fuellungen/Buchstaben als Mittellinie plotten",
+    )
+    ap.add_argument(
+        "--no-centerline",
+        dest="centerline",
+        action="store_false",
+        help="Konturen von Fuellungen zeichnen (wie bisher)",
+    )
+    ap.set_defaults(centerline=None)
     ap.add_argument(
         "--order", choices=["nearest", "source"], help="Reihenfolge der Pfade"
     )
@@ -1413,6 +1730,12 @@ def main(argv: list[str] | None = None) -> int:
         HATCH_SPACING = args.hatch
     if args.simplify is not None:
         SIMPLIFY = args.simplify
+    if args.pen_width is not None:
+        PEN_WIDTH = args.pen_width
+    if args.centerline is not None:
+        CENTERLINE = args.centerline
+    if PEN_WIDTH <= 0:
+        raise SystemExit("Fehler: PEN_WIDTH muss groesser als 0 sein.")
     if args.dashes is not None:
         DASHES = args.dashes
     if args.order is not None:

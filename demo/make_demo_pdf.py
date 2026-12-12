@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """Erzeugt demo/demo.pdf — eine 200 x 200 mm Schwarz-Weiss-Testseite.
 
-Aufruf:  python3 make_demo_pdf.py
+Aufruf:  uv run --locked demo/make_demo_pdf.py
 (nur zum Testen des Konverters, nicht Teil des eigentlichen Werkzeugs)
 """
 

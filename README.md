@@ -3,9 +3,13 @@
 `pdf2gcode.py` wandelt eine computergenerierte Schwarz-Weiß-PDF (z. B. 200 × 200 mm)
 in G-Code für einen Ender 5 Pro mit Marlin um. Text wird dabei in Pfade umgewandelt,
 Kurven werden abgeflacht, und jeder Pfad wird **genau einmal** gezeichnet.
+Dünne Füllungen wie Handschrift-Buchstaben werden auf Wunsch als **Mittellinie**
+(Skelett) geplottet, damit der Stift nicht außen und innen an jeder Kontur entlangfährt.
 
 ```
 pdf2gcode.py          Konverter (das eigentliche Werkzeug)
+pyproject.toml        Projektdefinition (Abhängigkeiten: PyMuPDF, NumPy)
+uv.lock               festgeschriebene Versionen, von uv genutzt
 demo/make_demo_pdf.py erzeugt eine 200×200-mm-Testseite
 demo/demo.pdf         Beispielseite
 demo/demo.gcode       daraus erzeugter G-Code
@@ -14,33 +18,33 @@ demo/demo.preview.svg Vorschau der Werkzeugwege
 
 ![Vorschau der Werkzeugwege: schwarz = zeichnen, rot = verfahren](demo/demo.preview.png)
 
-## Installation
+## Installation (uv + uv.lock)
 
-PyMuPDF wird nur für PDF-Eingaben benötigt (SVG geht ohne Zusatzpaket). Da
-Homebrew-Python keine systemweiten `pip`-Installationen erlaubt (PEP 668),
-am besten eine virtuelle Umgebung direkt im Projektordner:
-
-```bash
-cd code
-python3 -m venv .venv
-.venv/bin/python -m pip install pymupdf
-.venv/bin/python pdf2gcode.py demo/demo.pdf -o demo/demo.gcode
-```
-
-Alternativ mit [uv](https://docs.astral.sh/uv/), ohne venv:
+Das Projekt ist ein uv-Projekt: Python-Version und Abhängigkeiten (PyMuPDF,
+NumPy) stehen in `.python-version`/`pyproject.toml` und `uv.lock`. Die Umgebung
+wird von uv aus dem Lockfile erstellt – **kein manuelles venv, kein `pip install`**:
 
 ```bash
-uv run --with pymupdf pdf2gcode.py demo/demo.pdf -o demo/demo.gcode
+uv sync --locked                       # Umgebung exakt nach uv.lock
+uv run --locked pdf2gcode.py demo/demo.pdf -o demo/demo.gcode
 ```
 
-Getestet mit Python 3.9+ (entwickelt unter 3.15, PyMuPDF 1.28).
+`--locked` stellt sicher, dass wirklich die Versionen aus `uv.lock` verwendet
+werden (uv bricht ab, falls `pyproject.toml` und Lockfile auseinanderlaufen,
+statt das Lockfile still zu verändern). Ändern sich Abhängigkeiten, einmal
+`uv lock` ausführen und die neue `uv.lock` committen.
+
+Ohne uv läuft das Skript weiterhin, solange PyMuPDF (und für `CENTERLINE`
+zusätzlich NumPy) in der aktiven Python-Umgebung installiert sind; reine
+SVG-Eingabe ohne Text braucht keine Zusatzpakete.
+Das Skript selbst ist ab Python 3.9 lauffähig, das Projekt pinnt Python 3.15.
 
 ## Schnellstart
 
 ```bash
-python3 pdf2gcode.py zeichnung.pdf                     # -> zeichnung.gcode
-python3 pdf2gcode.py zeichnung.pdf -o plot.gcode --preview
-python3 pdf2gcode.py demo/demo.pdf -o demo/demo.gcode
+uv run --locked pdf2gcode.py zeichnung.pdf                # -> zeichnung.gcode
+uv run --locked pdf2gcode.py zeichnung.pdf -o plot.gcode --preview
+uv run --locked pdf2gcode.py demo/demo.pdf -o demo/demo.gcode
 ```
 
 Die wichtigsten Werte stehen **oben im Skript** im Block `KONFIGURATION` und
@@ -50,13 +54,15 @@ lassen sich zusätzlich über Kommandozeilen-Optionen überschreiben.
 
 | Parameter | Bedeutung | Standard |
 |---|---|---|
-| `Z_DRAW` | Z, bei der der Stift das Papier berührt | `0.30` mm |
-| `Z_LIFT` | Z für alle Verfahrwege (Stift oben) | `3.00` mm |
-| `Z_PARK` | Z am Job-Ende (Stift frei zum Abnehmen) | `10.00` mm |
+| `Z_DRAW` | Z, bei der der Stift das Papier berührt | `1.00` mm |
+| `Z_LIFT` | Z für alle Verfahrwege (Stift oben) | `4.00` mm |
+| `Z_PARK` | Z am Job-Ende (Stift frei zum Abnehmen) | `50.00` mm |
 | `Z_FEED` | Vorschub für Z-Bewegungen | `600` mm/min |
 | `F_DRAW` | Zeichengeschwindigkeit | `1800` mm/min (30 mm/s) |
 | `F_TRAVEL` | Verfahrgeschwindigkeit | `5000` mm/min (83 mm/s) |
 | `PEN_DWELL_MS` | Wartezeit nach Stift-Absenken (0 = aus) | `0` ms |
+| `PEN_WIDTH` | physische Strichbreite der Stiftspitze | `0.5` mm |
+| `CENTERLINE` | dünne Füllungen als Mittellinie plotten | an |
 | `BED_X`, `BED_Y` | Verfahrbereich (Ender 5 Pro) | `220` × `220` mm |
 | `HOME_CMD` | Homing-Befehl(e), eine Zeile pro Befehl | `G28` |
 | `SCALE`, `OFFSET_X/Y`, `CENTER_ON_BED` | Platzierung auf dem Bett | 1.0 / zentriert |
@@ -79,6 +85,8 @@ lassen sich zusätzlich über Kommandozeilen-Optionen überschreiben.
 --scale / --offset-x / --offset-y / --center / --no-center
 --rotate 0|90|180|270  --mirror-x
 --simplify MM          --order nearest|source --allow-out-of-bounds
+--pen-width MM         physische Stiftbreite (Centerline + Vorschau)
+--centerline / --no-centerline
 --hatch [MM]           Füllungen schraffieren (Abstand in mm)
 --dashes / --no-dashes
 --no-home              kein G28 (Maschine ist bereits gehomed)
@@ -86,6 +94,35 @@ lassen sich zusätzlich über Kommandozeilen-Optionen überschreiben.
 --preview [DATEI]      Vorschau-SVG der Werkzeugwege
 -v/--verbose
 ```
+
+## Strichbreite und Ein-Linien-Text
+
+Der G-Code selbst kennt **keine Strichbreite**: Eine Bahn ist immer eine Linie.
+Wie dick sie auf dem Papier wird, entscheidet allein die **Stiftspitze**. Der
+Parameter `PEN_WIDTH` beschreibt genau diese physische Breite:
+
+* Er steuert, ob eine dünne Füllung als Mittellinie gezeichnet wird.
+* Er wird als Linienbreite in der Vorschau-SVG verwendet, damit die Vorschau
+  realistisch aussieht.
+
+`stroke-width` aus der PDF/SVG wird für den Plotter nicht ausgewertet – eine
+breitere Kontur im PDF wird also nicht automatisch breiter geplottet. Wenn der
+Stift breiter ist als die gezeichnete Form (typisch bei Handschrift-Schriften),
+fährt der Konverter die Form nur **einmal** entlang der Mittellinie ab:
+
+```bash
+uv run --locked pdf2gcode.py handschrift.pdf --pen-width 0.6 --preview
+```
+
+Das funktioniert für Füllungen, deren Strichdicke (abgeschätzt über
+`2·Fläche/Umfang`) höchstens `PEN_WIDTH` beträgt. Breite Füllungen (z. B. ein
+fetter Titel oder eine große schwarze Fläche) bleiben als Umriss bzw. werden mit
+`--hatch` schraffiert. Mit `--no-centerline` lässt sich das alte Verhalten
+(Kontur innen und außen) erzwingen.
+
+Für den Plot gilt: `PEN_WIDTH` an die tatsächliche Stiftspitze anpassen (z. B.
+0,3 mm für einen dünnen Fineliner, 0,8 mm für einen Marker). Die Vorschau zeigt
+dann bereits die richtige Strichdicke.
 
 ## Sicherheit: Start, Ende, Z-Höhen
 
@@ -96,14 +133,14 @@ G21                ; Millimeter
 G90                ; absolute Koordinaten
 G94                ; Vorschub in mm/min
 G28                ; Homing (über HOME_CMD konfigurierbar)
-G0 Z3 F600         ; Stift sofort anheben – vor jeder XY-Bewegung
+G0 Z4 F600         ; Stift sofort anheben – vor jeder XY-Bewegung
 G0 X30 Y15 F5000   ; mit angehobenem Stift zum Startpunkt
-G1 Z0.3 F600       ; Stift absenken
+G1 Z1 F600         ; Stift absenken
 G1 F1800
 G1 X… Y…           ; zeichnen
-G1 Z3 F600         ; Stift anheben
+G1 Z4 F600         ; Stift anheben
 …
-G0 Z10 F600        ; am Ende hoch anheben
+G0 Z50 F600        ; am Ende hoch anheben
 M400               ; Bewegungen abwarten
 ```
 
@@ -139,10 +176,12 @@ gerade berührt, und die angezeigte Z-Position übernehmen.
 * **Vektoren** (Linien, Rechtecke, Kreise, Bézierkurven, Pfade) werden zu Polylinien
   in mm; Kreise/Bögen werden mit einstellbarer Toleranz abgeflacht.
 * **Text** wird beim PDF-Import über PyMuPDF in Pfade umgewandelt (keine Schrift
-  nötig) und als Buchstaben-Kontur gezeichnet.
-* **Füllungen** werden standardmäßig als **Umriss** gezeichnet. Mit `--hatch`
-  (z. B. `--hatch 0.8`) werden sie zusätzlich schraffiert – richtig auch bei
-  Löchern (Even-Odd-Regel). Für Text ist der Umriss meist die bessere Wahl.
+  nötig). Dünne Buchstaben-Striche (z. B. Handschrift-Schriften) werden als
+  **Mittellinie** gezeichnet; dicke/bold Konturen bleiben als Umriss.
+* **Füllungen** werden standardmäßig als **Umriss** gezeichnet. Dünne Füllungen
+  (Strichdicke ≤ `PEN_WIDTH`) werden zur Mittellinie reduziert. Mit `--hatch`
+  (z. B. `--hatch 0.8`) werden breite Füllungen zusätzlich schraffiert – richtig
+  auch bei Löchern (Even-Odd-Regel).
 * **Weiße Flächen** werden ignoriert (nur dunkle Konturen werden gezeichnet).
 * **Duplikate**: identische Pfade (z. B. Fill + Stroke derselben Kontur oder
   doppelt gezeichnete Linien) werden erkannt und nur einmal ausgegeben.
@@ -151,6 +190,9 @@ gerade berührt, und die angezeigte Z-Position übernehmen.
 ### Grenzen
 
 * Nur Schwarz-Weiß-Vektoren; Graustufen/Halbton werden als „dunkel“ behandelt.
+* Die Mittellinien-Erkennung arbeitet mit einem Raster-Skelett; sehr feine
+  Details können dadurch leicht geglättet werden. Für exakte Konturen
+  `--no-centerline` verwenden.
 * `clip-path` wird ignoriert (Warnung) – Beschnitt wird also nicht berücksichtigt.
 * Gestrichelte Linien werden standardmäßig durchgezogen gezeichnet (`--dashes`
   schaltet echte Striche ein, was viele Stiftbewegungen bedeutet).
@@ -169,9 +211,9 @@ gerade berührt, und die angezeigte Z-Position übernehmen.
 ## Beispiel
 
 ```bash
-$ python3 pdf2gcode.py demo/demo.pdf -o demo/demo.gcode --preview
+$ uv run --locked pdf2gcode.py demo/demo.pdf -o demo/demo.gcode --preview
 OK  demo.pdf -> demo.gcode
-    Seite 200.0 x 200.0 mm | 83 Pfade (83 vor Dedupe) | Zeichenweg 3.44 m
+    Seite 200.0 x 200.0 mm | 109 Pfade (109 vor Dedupe) | Zeichenweg 3.28 m
     Bounding-Box: X 18.0..202.0  Y 18.0..196.2 mm (Bett 220x220)
     Vorschau: demo/demo.preview.svg
 ```
