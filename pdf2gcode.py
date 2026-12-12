@@ -1,0 +1,1532 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+pdf2gcode.py — PDF/SVG -> G-Code fuer Stiftplotter (Marlin, Ender 5 Pro)
+
+Eingabe : computergenerierte Schwarz-Weiss-PDF (typ. 200 x 200 mm, ohne Graustufen)
+          optional auch SVG (Pfade; Text muss in Pfade konvertiert sein)
+Ausgabe : G-Code (G21 = mm, G90 = absolut), Stift wird pro Pfad genau einmal gezeichnet
+
+Abhaengigkeit fuer PDF:  python3 -m pip install pymupdf
+(SVG-Eingabe funktioniert ohne Zusatzpakete.)
+
+Beispiele:
+    python3 pdf2gcode.py zeichnung.pdf
+    python3 pdf2gcode.py zeichnung.pdf -o plot.gcode --preview
+    python3 pdf2gcode.py zeichnung.pdf --z-draw 0.2 --z-lift 2.5 --f-draw 1500
+    python3 pdf2gcode.py zeichnung.svg --hatch 0.8          # Flaechen schraffieren
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import math
+import os
+import re
+import sys
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+
+# =============================================================================
+#  KONFIGURATION  —  hier die Werte fuer den eigenen Plotter anpassen
+#  Alle Laengen in mm, alle Vorschuebe in mm/min (Marlin-Standard)
+# =============================================================================
+
+# --- Stift / Z-Achse ---------------------------------------------------------
+Z_DRAW = 1.00  # Stift auf dem Papier (Z beim Zeichnen)
+Z_LIFT = 4.00  # Stift angehoben (Z fuer alle Verfahrwege)
+Z_PARK = 50.00  # Stift am Job-Ende anheben (Freigabe zum Abnehmen)
+Z_FEED = 600  # Vorschub fuer Z-Bewegungen (mm/min) -> 10 mm/s
+PEN_DWELL_MS = 0  # optionales Warten nach Stift-Absenken/-Anheben (ms)
+
+# --- Geschwindigkeiten -------------------------------------------------------
+F_DRAW = 1800  # Zeichengeschwindigkeit (mm/min)  -> 30 mm/s
+F_TRAVEL = 5000  # Verfahrgeschwindigkeit (mm/min)  -> 83 mm/s
+
+# --- Maschine (Ender 5 Pro) --------------------------------------------------
+BED_X = 220.0  # nutzbarer Verfahrbereich X (mm)
+BED_Y = 220.0  # nutzbarer Verfahrbereich Y (mm)
+HOME_CMD = "G28"  # Homing-Befehl(e), pro Zeile ein Befehl (";" = Kommentar).
+# "G28" = alle Achsen. Wer Z NICHT homen will:
+#   "G28 X Y\nG92 Z0"  (Achtung: Pen muss exakt passen!)
+START_X = None  # Startpunkt vor dem ersten Pfad (None = erster Pfadpunkt)
+START_Y = None
+PARK = False  # Nach dem Zeichnen zu PARK_X/PARK_Y fahren?
+PARK_X = 0.0
+PARK_Y = 0.0
+MOTORS_OFF = False  # am Ende M84 (Motoren aus)? Standard: aus, Position halten
+
+# --- Seitenplatzierung -------------------------------------------------------
+SCALE = 1.0  # Skalierung der Zeichnung (1.0 = 1:1)
+CENTER_ON_BED = True  # Zeichnung mittig aufs Bett legen (empfohlen)
+OFFSET_X = 10.0  # linker Rand in mm (nur wenn CENTER_ON_BED = False)
+OFFSET_Y = 10.0  # vorderer Rand in mm (nur wenn CENTER_ON_BED = False)
+MIRROR_X = False  # horizontal spiegeln (fuer von hinten bedruckte Folien)
+ROTATE_DEG = 0  # 0 / 90 / 180 / 270 Grad drehen
+
+# --- Pfadaufbereitung --------------------------------------------------------
+CURVE_TOLERANCE = 0.05  # max. Abweichung beim Abflachen von Kurven (mm)
+SIMPLIFY = 0.03  # Punkte-Reduktion (Ramer-Douglas-Peucker, mm); 0 = aus
+MIN_SEGMENT = 0.05  # kuerzere Teilstuecke verwerfen (mm)
+ORDER = "nearest"  # "nearest" = kurze Wege, "source" = PDF-Reihenfolge
+DEDUPE = True  # identische Pfade nur einmal zeichnen
+DASHES = False  # gestrichelte Linien als Striche zeichnen (sonst durchgezogen)
+HATCH = False  # gefuellte Flaechen schraffieren (statt nur Umriss)
+HATCH_SPACING = 0.8  # Schraffurabstand (mm)
+HATCH_ANGLE = 45.0  # Schraffurwinkel (Grad)
+
+# --- Sicherheit --------------------------------------------------------------
+ALLOW_OUT_OF_BOUNDS = False  # True = Koordinaten ausserhalb des Betts zulassen
+WHITE_THRESHOLD = 0.75  # Farben heller als das gelten als "Weiss" -> ignorieren
+
+# =============================================================================
+
+
+# -----------------------------------------------------------------------------
+#  Datenstrukturen
+# -----------------------------------------------------------------------------
+@dataclass
+class Polyline:
+    """Ein zu zeichnender Pfad in Plotter-Koordinaten (mm, Ursprung vorn links)."""
+
+    pts: list[tuple[float, float]]
+    closed: bool = False
+    dash: tuple[float, ...] | None = None  # Strichmuster (mm), None = durchgezogen
+
+    @property
+    def length(self) -> float:
+        total = sum(math.dist(a, b) for a, b in zip(self.pts, self.pts[1:]))
+        if self.closed and len(self.pts) > 2:
+            total += math.dist(self.pts[-1], self.pts[0])
+        return total
+
+
+@dataclass
+class PageInfo:
+    width_mm: float = 200.0
+    height_mm: float = 200.0
+    warnings: list[str] = field(default_factory=list)
+
+
+# -----------------------------------------------------------------------------
+#  2D-Affinmatrix (SVG-Reihenfolge: x' = a*x + c*y + e ; y' = b*x + d*y + f)
+# -----------------------------------------------------------------------------
+Matrix = tuple[float, float, float, float, float, float]
+IDENTITY: Matrix = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+
+
+def mat_mul(m: Matrix, n: Matrix) -> Matrix:
+    a1, b1, c1, d1, e1, f1 = m
+    a2, b2, c2, d2, e2, f2 = n
+    return (
+        a1 * a2 + c1 * b2,
+        b1 * a2 + d1 * b2,
+        a1 * c2 + c1 * d2,
+        b1 * c2 + d1 * d2,
+        a1 * e2 + c1 * f2 + e1,
+        b1 * e2 + d1 * f2 + f1,
+    )
+
+
+def mat_apply(m: Matrix, p: tuple[float, float]) -> tuple[float, float]:
+    a, b, c, d, e, f = m
+    x, y = p
+    return (a * x + c * y + e, b * x + d * y + f)
+
+
+def mat_scale(m: Matrix) -> float:
+    return math.sqrt(abs(m[0] * m[3] - m[1] * m[2])) or 1.0
+
+
+_NUM_RE = re.compile(r"[+-]?(?:\d*\.\d+|\d+\.?)(?:[eE][+-]?\d+)?")
+
+
+class _Scanner:
+    """Kleiner Tokenizer fuer SVG-Pfaddaten ('d'-Attribut)."""
+
+    def __init__(self, text: str):
+        self.s = text
+        self.i = 0
+        self.n = len(text)
+
+    def skip(self) -> None:
+        while self.i < self.n and self.s[self.i] in " \t\r\n,":
+            self.i += 1
+
+    def end(self) -> bool:
+        self.skip()
+        return self.i >= self.n
+
+    def peek(self) -> str:
+        self.skip()
+        return self.s[self.i] if self.i < self.n else ""
+
+    def number(self) -> float:
+        self.skip()
+        m = _NUM_RE.match(self.s, self.i)
+        if not m:
+            raise ValueError(
+                f"Zahl erwartet an Position {self.i}: {self.s[self.i:self.i + 20]!r}"
+            )
+        self.i = m.end()
+        return float(m.group())
+
+    def flag(self) -> int:
+        self.skip()
+        if self.i < self.n and self.s[self.i] in "01":
+            v = int(self.s[self.i])
+            self.i += 1
+            return v
+        return 1 if self.number() else 0
+
+
+def _dist_point_line(p, a, b) -> float:
+    ax, ay = a
+    bx, by = b
+    px, py = p
+    dx, dy = bx - ax, by - ay
+    L2 = dx * dx + dy * dy
+    if L2 <= 1e-18:
+        return math.dist(p, a)
+    t = ((px - ax) * dx + (py - ay) * dy) / L2
+    if t < 0.0:
+        return math.dist(p, a)
+    if t > 1.0:
+        return math.dist(p, b)
+    cx, cy = ax + t * dx, ay + t * dy
+    return math.dist(p, (cx, cy))
+
+
+def _flatten_cubic(p0, p1, p2, p3, tol, out, depth=0) -> None:
+    if depth >= 24 or (
+        _dist_point_line(p1, p0, p3) <= tol and _dist_point_line(p2, p0, p3) <= tol
+    ):
+        out.append(p3)
+        return
+    p01 = ((p0[0] + p1[0]) / 2, (p0[1] + p1[1]) / 2)
+    p12 = ((p1[0] + p2[0]) / 2, (p1[1] + p2[1]) / 2)
+    p23 = ((p2[0] + p3[0]) / 2, (p2[1] + p3[1]) / 2)
+    p012 = ((p01[0] + p12[0]) / 2, (p01[1] + p12[1]) / 2)
+    p123 = ((p12[0] + p23[0]) / 2, (p12[1] + p23[1]) / 2)
+    mid = ((p012[0] + p123[0]) / 2, (p012[1] + p123[1]) / 2)
+    _flatten_cubic(p0, p01, p012, mid, tol, out, depth + 1)
+    _flatten_cubic(mid, p123, p23, p3, tol, out, depth + 1)
+
+
+def _arc_to_cubics(p0, rx, ry, phi_deg, large, sweep, p1):
+    """SVG-Ellipsenbogen -> Liste von kubischen Bezier-Segmenten (SVG-Spez. F.6)."""
+    if rx == 0 or ry == 0:
+        return []
+    rx, ry = abs(rx), abs(ry)
+    phi = math.radians(phi_deg)
+    cosphi, sinphi = math.cos(phi), math.sin(phi)
+    dx2, dy2 = (p0[0] - p1[0]) / 2.0, (p0[1] - p1[1]) / 2.0
+    x1p = cosphi * dx2 + sinphi * dy2
+    y1p = -sinphi * dx2 + cosphi * dy2
+    lam = (x1p**2) / (rx**2) + (y1p**2) / (ry**2)
+    if lam > 1.0:
+        s = math.sqrt(lam)
+        rx, ry = rx * s, ry * s
+    num = rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p
+    den = rx * rx * y1p * y1p + ry * ry * x1p * x1p
+    coef = math.sqrt(max(0.0, num / den)) if den > 0 else 0.0
+    if large == sweep:
+        coef = -coef
+    cxp = coef * rx * y1p / ry
+    cyp = -coef * ry * x1p / rx
+    cx = cosphi * cxp - sinphi * cyp + (p0[0] + p1[0]) / 2.0
+    cy = sinphi * cxp + cosphi * cyp + (p0[1] + p1[1]) / 2.0
+
+    def ang(ux, uy, vx, vy):
+        return math.atan2(ux * vy - uy * vx, ux * vx + uy * vy)
+
+    theta1 = ang(1, 0, (x1p - cxp) / rx, (y1p - cyp) / ry)
+    dtheta = ang(
+        (x1p - cxp) / rx, (y1p - cyp) / ry, (-x1p - cxp) / rx, (-y1p - cyp) / ry
+    )
+    if not sweep and dtheta > 0:
+        dtheta -= 2 * math.pi
+    elif sweep and dtheta < 0:
+        dtheta += 2 * math.pi
+
+    nseg = max(1, int(math.ceil(abs(dtheta) / (math.pi / 2))))
+    delta = dtheta / nseg
+    t = 4.0 / 3.0 * math.tan(delta / 4.0)
+    segs = []
+    th = theta1
+    for _ in range(nseg):
+        cos1, sin1 = math.cos(th), math.sin(th)
+        th2 = th + delta
+        cos2, sin2 = math.cos(th2), math.sin(th2)
+
+        def pt(c, s):
+            x = rx * c
+            y = ry * s
+            return (cosphi * x - sinphi * y + cx, sinphi * x + cosphi * y + cy)
+
+        q1 = pt(cos1 - t * sin1, sin1 + t * cos1)
+        q2 = pt(cos2 + t * sin2, sin2 - t * cos2)
+        q3 = pt(cos2, sin2)
+        segs.append((q1, q2, q3))
+        th = th2
+    return segs
+
+
+def parse_path_d(d: str, tol: float) -> list[tuple[list[tuple[float, float]], bool]]:
+    """SVG-Pfaddaten -> Liste von (Punktliste, geschlossen)."""
+    sc = _Scanner(d)
+    subpaths: list[tuple[list[tuple[float, float]], bool]] = []
+    cur = (0.0, 0.0)
+    start = (0.0, 0.0)
+    pts: list[tuple[float, float]] = []
+    cmd: str | None = None
+    last_c1 = None  # letzter kubischer Kontrollpunkt (fuer S)
+    last_q = None  # letzter quadratischer Kontrollpunkt (fuer T)
+
+    def flush(closed: bool = False) -> None:
+        nonlocal pts
+        if len(pts) >= 2:
+            subpaths.append((pts, closed))
+        pts = []
+
+    while not sc.end():
+        ch = sc.peek()
+        if ch.isalpha():
+            cmd = ch
+            sc.i += 1
+        elif cmd is None:
+            raise ValueError("Pfaddaten beginnen nicht mit einem Befehl")
+        else:
+            if cmd == "M":
+                cmd = "L"
+            elif cmd == "m":
+                cmd = "l"
+
+        if cmd is None:
+            break
+        up = cmd.upper()
+        rel = cmd.islower()
+        ox, oy = cur if rel else (0.0, 0.0)
+
+        if up == "M":
+            x, y = sc.number() + ox, sc.number() + oy
+            flush()
+            cur = start = (x, y)
+            pts = [cur]
+            last_c1 = last_q = None
+        elif up == "L":
+            x, y = sc.number() + ox, sc.number() + oy
+            if not pts:
+                pts = [cur]
+            cur = (x, y)
+            pts.append(cur)
+            last_c1 = last_q = None
+        elif up == "H":
+            x = sc.number() + ox
+            if not pts:
+                pts = [cur]
+            cur = (x, cur[1])
+            pts.append(cur)
+            last_c1 = last_q = None
+        elif up == "V":
+            y = sc.number() + oy
+            if not pts:
+                pts = [cur]
+            cur = (cur[0], y)
+            pts.append(cur)
+            last_c1 = last_q = None
+        elif up == "C":
+            c1 = (sc.number() + ox, sc.number() + oy)
+            c2 = (sc.number() + ox, sc.number() + oy)
+            p = (sc.number() + ox, sc.number() + oy)
+            if not pts:
+                pts = [cur]
+            _flatten_cubic(cur, c1, c2, p, tol, pts)
+            last_c1, last_q = c2, None
+            cur = p
+        elif up == "S":
+            c1 = (2 * cur[0] - last_c1[0], 2 * cur[1] - last_c1[1]) if last_c1 else cur
+            c2 = (sc.number() + ox, sc.number() + oy)
+            p = (sc.number() + ox, sc.number() + oy)
+            if not pts:
+                pts = [cur]
+            _flatten_cubic(cur, c1, c2, p, tol, pts)
+            last_c1, last_q = c2, None
+            cur = p
+        elif up == "Q":
+            q = (sc.number() + ox, sc.number() + oy)
+            p = (sc.number() + ox, sc.number() + oy)
+            c1 = (
+                cur[0] + 2.0 / 3.0 * (q[0] - cur[0]),
+                cur[1] + 2.0 / 3.0 * (q[1] - cur[1]),
+            )
+            c2 = (p[0] + 2.0 / 3.0 * (q[0] - p[0]), p[1] + 2.0 / 3.0 * (q[1] - p[1]))
+            if not pts:
+                pts = [cur]
+            _flatten_cubic(cur, c1, c2, p, tol, pts)
+            last_q, last_c1 = q, None
+            cur = p
+        elif up == "T":
+            q = (2 * cur[0] - last_q[0], 2 * cur[1] - last_q[1]) if last_q else cur
+            p = (sc.number() + ox, sc.number() + oy)
+            c1 = (
+                cur[0] + 2.0 / 3.0 * (q[0] - cur[0]),
+                cur[1] + 2.0 / 3.0 * (q[1] - cur[1]),
+            )
+            c2 = (p[0] + 2.0 / 3.0 * (q[0] - p[0]), p[1] + 2.0 / 3.0 * (q[1] - p[1]))
+            if not pts:
+                pts = [cur]
+            _flatten_cubic(cur, c1, c2, p, tol, pts)
+            last_q, last_c1 = q, None
+            cur = p
+        elif up == "A":
+            rx, ry, rot = sc.number(), sc.number(), sc.number()
+            large, sweep = sc.flag(), sc.flag()
+            p = (sc.number() + ox, sc.number() + oy)
+            if not pts:
+                pts = [cur]
+            for q1, q2, q3 in _arc_to_cubics(cur, rx, ry, rot, large, sweep, p):
+                _flatten_cubic(cur, q1, q2, q3, tol, pts)
+                cur = q3
+            cur = p
+            last_c1 = last_q = None
+        elif up == "Z":
+            if pts:
+                if math.dist(pts[-1], start) > 1e-9:
+                    pts.append(start)
+                flush(closed=True)
+            cur = start
+            last_c1 = last_q = None
+        else:
+            raise ValueError(f"Unbekannter Pfadbefehl: {cmd!r}")
+
+    flush(closed=False)
+    return subpaths
+
+
+# -----------------------------------------------------------------------------
+#  SVG-Parser (auch fuer die SVG-Ausgabe von PyMuPDF)
+# -----------------------------------------------------------------------------
+_SHAPE_TAGS = {"path", "rect", "circle", "ellipse", "line", "polyline", "polygon"}
+_INHERITED = (
+    "fill",
+    "stroke",
+    "stroke-width",
+    "stroke-dasharray",
+    "fill-opacity",
+    "stroke-opacity",
+    "opacity",
+    "fill-rule",
+    "display",
+    "visibility",
+)
+
+
+def _tag(el) -> str:
+    t = el.tag if isinstance(el.tag, str) else ""
+    return t.rsplit("}", 1)[-1]
+
+
+def _local_attr(el, name: str) -> str | None:
+    if name in el.attrib:
+        return el.attrib[name]
+    for k, v in el.attrib.items():
+        if k.rsplit("}", 1)[-1] == name:
+            return v
+    return None
+
+
+def _parse_transform(s: str | None) -> Matrix:
+    m = IDENTITY
+    if not s:
+        return m
+    for name, args in re.findall(r"(\w+)\s*\(([^)]*)\)", s):
+        vals = [
+            float(v)
+            for v in re.findall(r"[-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?", args)
+        ]
+        if name == "matrix" and len(vals) == 6:
+            t = tuple(vals)  # type: ignore[assignment]
+        elif name == "translate" and vals:
+            t = (1.0, 0.0, 0.0, 1.0, vals[0], vals[1] if len(vals) > 1 else 0.0)
+        elif name == "scale" and vals:
+            sx = vals[0]
+            sy = vals[1] if len(vals) > 1 else sx
+            t = (sx, 0.0, 0.0, sy, 0.0, 0.0)
+        elif name == "rotate" and vals:
+            a = math.radians(vals[0])
+            ca, sa = math.cos(a), math.sin(a)
+            r = (ca, sa, -sa, ca, 0.0, 0.0)
+            if len(vals) >= 3:
+                cx, cy = vals[1], vals[2]
+                r = mat_mul(mat_mul((1, 0, 0, 1, cx, cy), r), (1, 0, 0, 1, -cx, -cy))
+            t = r
+        elif name == "skewX" and vals:
+            t = (1.0, 0.0, math.tan(math.radians(vals[0])), 1.0, 0.0, 0.0)
+        elif name == "skewY" and vals:
+            t = (1.0, math.tan(math.radians(vals[0])), 0.0, 1.0, 0.0, 0.0)
+        else:
+            continue
+        m = mat_mul(m, t)
+    return m
+
+
+def _parse_length(s: str | None, default: float = 0.0) -> float:
+    if not s:
+        return default
+    s = s.strip()
+    m = re.match(r"([-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?)\s*([a-z%]*)", s, re.I)
+    if not m:
+        return default
+    v = float(m.group(1))
+    unit = (m.group(2) or "").lower()
+    factor = {
+        "": 1.0,
+        "px": 1.0,
+        "pt": 1.0,
+        "mm": 72.0 / 25.4,
+        "cm": 720.0 / 25.4,
+        "in": 72.0,
+        "pc": 12.0,
+        "q": 72.0 / 101.6,
+        "%": 1.0,
+    }.get(unit, 1.0)
+    return v * factor
+
+
+def _parse_dash(spec: str | None, scale: float) -> tuple[float, ...] | None:
+    """stroke-dasharray -> Strichmuster in mm."""
+    if not spec:
+        return None
+    s = spec.strip().lower()
+    if s in ("none", ""):
+        return None
+    nums = [float(v) for v in re.findall(r"[+-]?(?:\d*\.\d+|\d+\.?)", s)]
+    if not nums:
+        return None
+    vals = tuple(max(0.0, v * scale) for v in nums)
+    if all(v <= 1e-6 for v in vals):
+        return None
+    if len(vals) % 2:
+        vals = vals * 2  # ungerade Anzahl wird wiederholt (SVG-Regel)
+    return vals
+
+
+def _color_darkness(spec: str | None) -> float | None:
+    """0 = schwarz, 1 = weiss, None = keine Farbe ('none'/ungueltig)."""
+    if not spec:
+        return None
+    s = spec.strip().lower()
+    if s in ("none", "transparent", "currentcolor"):
+        return None
+    if s.startswith("url("):
+        return 0.0
+    named = {
+        "black": "#000000",
+        "white": "#ffffff",
+        "red": "#ff0000",
+        "blue": "#0000ff",
+        "green": "#008000",
+        "gray": "#808080",
+        "grey": "#808080",
+        "yellow": "#ffff00",
+    }
+    s = named.get(s, s)
+    if s.startswith("#"):
+        h = s[1:]
+        if len(h) == 3:
+            h = "".join(c * 2 for c in h)
+        if len(h) < 6:
+            return 0.0
+        try:
+            r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+        except ValueError:
+            return 0.0
+    elif s.startswith("rgb"):
+        nums = [float(v) for v in re.findall(r"[\d.]+%?", s)]
+        if len(nums) < 3:
+            return 0.0
+        r, g, b = (v * 2.55 if s.count("%") else v for v in nums[:3])
+    else:
+        return 0.0
+    return (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+
+
+class SvgReader:
+    def __init__(self, toc_mm: float = 0.05):
+        self.tol = toc_mm
+        self.page_w = 200.0
+        self.page_h = 200.0
+        self.paths: list[Polyline] = []
+        self.warnings: list[str] = []
+        self.ids: dict[str, ET.Element] = {}
+        self._warned: set[str] = set()
+        self._use_depth = 0
+
+    def warn_once(self, msg: str) -> None:
+        if msg not in self._warned:
+            self._warned.add(msg)
+            self.warnings.append(msg)
+
+    # -- Hauptlauf ------------------------------------------------------------
+    def read(self, svg_text: str) -> None:
+        root = ET.fromstring(svg_text)
+        self._collect_ids(root)
+
+        vb = _local_attr(root, "viewBox")
+        w_attr = _local_attr(root, "width")
+        h_attr = _local_attr(root, "height")
+        if vb:
+            x0, y0, vw, vh = (float(v) for v in re.findall(r"[-+]?[\d.eE+-]+", vb)[:4])
+        else:
+            vw = _parse_length(w_attr, 566.93)
+            vh = _parse_length(h_attr, 566.93)
+            x0 = y0 = 0.0
+        # SVG-Einheiten -> mm (1 Einheit = 1 pt, wenn width in pt/ohne Einheit)
+        unit_pt = _parse_length(w_attr, vw) / vw if vw else 1.0
+        self.page_w = vw * unit_pt * 25.4 / 72.0
+        self.page_h = vh * unit_pt * 25.4 / 72.0
+        mm_per_unit = self.page_w / vw if vw else 1.0
+
+        base = (
+            mm_per_unit,
+            0.0,
+            0.0,
+            mm_per_unit,
+            -x0 * mm_per_unit,
+            -y0 * mm_per_unit,
+        )
+        self._walk(root, base, {})
+
+    def _collect_ids(self, el) -> None:
+        for child in el.iter():
+            i = child.attrib.get("id")
+            if i:
+                self.ids[i] = child
+
+    # -- Traversierung --------------------------------------------------------
+    def _walk(self, el, ctm: Matrix, style: dict, from_use: bool = False) -> None:
+        tag = _tag(el)
+        if tag in ("defs", "clipPath", "mask", "pattern", "marker"):
+            return
+        if tag == "symbol" and not from_use:
+            return
+
+        st = dict(style)
+        for k in _INHERITED:
+            v = _local_attr(el, k)
+            if v is not None:
+                st[k] = v
+        if st.get("display") == "none" or st.get("visibility") in (
+            "hidden",
+            "collapse",
+        ):
+            return
+
+        ctm = mat_mul(ctm, _parse_transform(_local_attr(el, "transform")))
+
+        if tag == "use":
+            href = _local_attr(el, "href") or _local_attr(el, "xlink:href")
+            if not href or not href.startswith("#"):
+                return
+            target = self.ids.get(href[1:])
+            if target is None or self._use_depth > 12:
+                return
+            tx = _parse_length(_local_attr(el, "x"))
+            ty = _parse_length(_local_attr(el, "y"))
+            m = mat_mul(ctm, (1.0, 0.0, 0.0, 1.0, tx, ty))
+            # symbol/group mit viewBox -> skalieren
+            if _tag(target) in ("symbol", "svg"):
+                vb = _local_attr(target, "viewBox")
+                if vb:
+                    x0, y0, vw, vh = (
+                        float(v) for v in re.findall(r"[-+]?[\d.eE+-]+", vb)[:4]
+                    )
+                    uw = _parse_length(_local_attr(el, "width"), vw)
+                    uh = _parse_length(_local_attr(el, "height"), vh)
+                    if vw and vh:
+                        sx, sy = uw / vw, uh / vh
+                        m = mat_mul(m, (sx, 0.0, 0.0, sy, -x0 * sx, -y0 * sy))
+            self._use_depth += 1
+            try:
+                self._walk(target, m, st, from_use=True)
+            finally:
+                self._use_depth -= 1
+            return
+
+        if tag in ("g", "a", "switch", "svg"):
+            if _local_attr(el, "clip-path"):
+                self.warn_once(
+                    "clip-path wird ignoriert (Inhalt wird unbeschnitten gezeichnet)"
+                )
+            for child in el:
+                self._walk(child, ctm, st)
+            return
+
+        if tag == "image":
+            self.warn_once("Rasterbilder werden nicht geplottet (nur Vektoren)")
+            return
+        if tag == "text":
+            self.warn_once(
+                "Text im SVG wird nicht geplottet - Text bitte in Pfade umwandeln"
+            )
+            return
+        if tag in _SHAPE_TAGS:
+            self._emit(el, tag, ctm, st)
+            return
+        # unbekannte Container: Kinder weiter durchlaufen
+        if len(el):
+            for child in el:
+                self._walk(child, ctm, st)
+
+    # -- Geometrie eines Elements --------------------------------------------
+    def _emit(self, el, tag: str, ctm: Matrix, st: dict) -> None:
+        def _num(key: str, default: float = 1.0) -> float:
+            try:
+                return float(st.get(key, default))
+            except TypeError, ValueError:
+                return default
+
+        # SVG-Standardwerte: fill = schwarz, stroke = keine
+        fill_d = _color_darkness(st.get("fill", "#000000"))
+        stroke_d = _color_darkness(st.get("stroke", "none"))
+        fill_o = _num("fill-opacity") * _num("opacity")
+        stroke_o = _num("stroke-opacity") * _num("opacity")
+
+        dark_fill = fill_d is not None and fill_d <= WHITE_THRESHOLD and fill_o > 0.02
+        dark_stroke = (
+            stroke_d is not None and stroke_d <= WHITE_THRESHOLD and stroke_o > 0.02
+        )
+        if not dark_fill and not dark_stroke:
+            return
+
+        tol_user = self.tol / max(mat_scale(ctm), 1e-9)
+        try:
+            subs = self._geometry(el, tag, tol_user)
+        except Exception as exc:  # defekte Einzelpfade nicht den Job kosten lassen
+            self.warn_once(f"Element <{tag}> konnte nicht gelesen werden: {exc}")
+            return
+
+        # Fuellung -> Umriss (und optional Schraffur), Strich -> Linie.
+        # Jedes Element wird nur EINMAL ausgegeben (kein Doppelzeichnen bei B+W).
+        dash = None
+        if dark_stroke and DASHES:
+            dash = _parse_dash(st.get("stroke-dasharray"), mat_scale(ctm))
+
+        # Eine Fuellung liegt nur vor, wenn sie im SVG ausdruecklich gesetzt ist
+        # oder die Kontur geschlossen ist. Sonst wuerde z.B. eine offene Linie
+        # als "gefuellt" gelten und ein zweites Mal zurueckgezeichnet werden.
+        fill_declared = "fill" in st
+        area_shape = tag in ("rect", "circle", "ellipse", "polygon")
+        fill_polys: list[list[tuple[float, float]]] = []
+
+        for pts, closed in subs:
+            if len(pts) < 2:
+                continue
+            fill_here = dark_fill and (area_shape or fill_declared or closed)
+            mm = [mat_apply(ctm, p) for p in pts]
+            is_closed = closed or fill_here
+            if is_closed and math.dist(mm[0], mm[-1]) > 1e-9:
+                mm.append(mm[0])
+            self.paths.append(
+                Polyline(mm, closed=is_closed, dash=None if fill_here else dash)
+            )
+            if fill_here and HATCH and len(mm) >= 4:
+                fill_polys.append(mm[:-1])
+
+        if fill_polys:
+            self.paths.extend(
+                hatch_polygons(fill_polys, HATCH_SPACING, HATCH_ANGLE, self.tol)
+            )
+
+    def _geometry(self, el, tag: str, tol: float):
+        if tag == "path":
+            d = _local_attr(el, "d") or ""
+            return parse_path_d(d, tol)
+        if tag == "rect":
+            x = _parse_length(_local_attr(el, "x"))
+            y = _parse_length(_local_attr(el, "y"))
+            w = _parse_length(_local_attr(el, "width"))
+            h = _parse_length(_local_attr(el, "height"))
+            rx = _parse_length(_local_attr(el, "rx"), 0.0)
+            ry = _parse_length(_local_attr(el, "ry"), 0.0)
+            if w <= 0 or h <= 0:
+                return []
+            if rx <= 0 and ry <= 0:
+                return [
+                    ([(x, y), (x + w, y), (x + w, y + h), (x, y + h), (x, y)], True)
+                ]
+            rx = min(rx or ry, w / 2)
+            ry = min(ry or rx, h / 2)
+            pts: list[tuple[float, float]] = []
+            corners = [
+                ((x + w - rx, y + ry), math.pi * 1.5, math.pi * 0.5),
+                ((x + w - rx, y + h - ry), 0.0, math.pi * 0.5),
+                ((x + rx, y + h - ry), math.pi * 0.5, math.pi * 0.5),
+                ((x + rx, y + ry), math.pi, math.pi * 0.5),
+            ]
+            for (cx, cy), a0, da in corners:
+                n = max(4, int(abs(da) / (math.pi / 16)))
+                for i in range(n + 1):
+                    a = a0 + da * i / n
+                    p = (cx + rx * math.cos(a), cy + ry * math.sin(a))
+                    if not pts or math.dist(p, pts[-1]) > 1e-9:
+                        pts.append(p)
+            if math.dist(pts[0], pts[-1]) > 1e-9:
+                pts.append(pts[0])
+            return [(pts, True)]
+        if tag in ("circle", "ellipse"):
+            cx = _parse_length(_local_attr(el, "cx"))
+            cy = _parse_length(_local_attr(el, "cy"))
+            if tag == "circle":
+                rx = ry = _parse_length(_local_attr(el, "r"))
+            else:
+                rx = _parse_length(_local_attr(el, "rx"))
+                ry = _parse_length(_local_attr(el, "ry"))
+            if rx <= 0 or ry <= 0:
+                return []
+            # Segmentanzahl aus zulaessiger Pfeilhoehe (Sagitta) bestimmen
+            r = max(rx, ry)
+            step = 2.0 * math.sqrt(max(2.0 * tol * r, 1e-12))
+            n = int(min(720, max(12, math.ceil(2 * math.pi * r / step))))
+            pts = []
+            for i in range(n + 1):
+                a = 2 * math.pi * i / n
+                pts.append((cx + rx * math.cos(a), cy + ry * math.sin(a)))
+            return [(pts, True)]
+        if tag == "line":
+            return [
+                (
+                    [
+                        (
+                            _parse_length(_local_attr(el, "x1")),
+                            _parse_length(_local_attr(el, "y1")),
+                        ),
+                        (
+                            _parse_length(_local_attr(el, "x2")),
+                            _parse_length(_local_attr(el, "y2")),
+                        ),
+                    ],
+                    False,
+                )
+            ]
+        if tag in ("polyline", "polygon"):
+            raw = _local_attr(el, "points") or ""
+            nums = [
+                float(v)
+                for v in re.findall(r"[-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?", raw)
+            ]
+            pts = list(zip(nums[0::2], nums[1::2]))
+            closed = tag == "polygon"
+            if closed and pts and math.dist(pts[0], pts[-1]) > 1e-9:
+                pts.append(pts[0])
+            return [(pts, closed)]
+        return []
+
+
+# -----------------------------------------------------------------------------
+#  Schraffur gefuellter Flaechen (Even-Odd-Regel, wie im PDF/SVG)
+# -----------------------------------------------------------------------------
+def hatch_polygons(
+    polys: list[list[tuple[float, float]]], spacing: float, angle_deg: float, tol: float
+) -> list[Polyline]:
+    if not polys or spacing <= 0:
+        return []
+    a = math.radians(angle_deg)
+    ca, sa = math.cos(-a), math.sin(-a)
+
+    def rot(p):
+        return (p[0] * ca - p[1] * sa, p[0] * sa + p[1] * ca)
+
+    def unrot(p):
+        return (p[0] * ca + p[1] * sa, -p[0] * sa + p[1] * ca)
+
+    edges = []
+    ys = []
+    for poly in polys:
+        if len(poly) < 3:
+            continue
+        rp = [rot(p) for p in poly]
+        for i in range(len(rp)):
+            p1, p2 = rp[i], rp[(i + 1) % len(rp)]
+            if abs(p1[1] - p2[1]) > 1e-12:
+                edges.append((p1, p2))
+                ys.extend((p1[1], p2[1]))
+    if not edges:
+        return []
+
+    y = min(ys) + spacing * 0.5
+    out: list[Polyline] = []
+    safety = 0
+    while y < max(ys) and safety < 1_000_000:
+        safety += 1
+        xs = []
+        for (x1, y1), (x2, y2) in edges:
+            if (y1 <= y < y2) or (y2 <= y < y1):
+                t = (y - y1) / (y2 - y1)
+                xs.append(x1 + t * (x2 - x1))
+        xs.sort()
+        for i in range(0, len(xs) - 1, 2):
+            xa, xb = xs[i], xs[i + 1]
+            if xb - xa <= tol:
+                continue
+            out.append(Polyline([unrot((xa, y)), unrot((xb, y))], closed=False))
+        y += spacing
+    return out
+
+
+# -----------------------------------------------------------------------------
+#  Pfadaufbereitung
+# -----------------------------------------------------------------------------
+def _rdp(pts: list[tuple[float, float]], eps: float) -> list[tuple[float, float]]:
+    if len(pts) < 3 or eps <= 0:
+        return pts
+    keep = [False] * len(pts)
+    keep[0] = keep[-1] = True
+    stack = [(0, len(pts) - 1)]
+    while stack:
+        i0, i1 = stack.pop()
+        if i1 <= i0 + 1:
+            continue
+        dmax, idx = -1.0, -1
+        for i in range(i0 + 1, i1):
+            d = _dist_point_line(pts[i], pts[i0], pts[i1])
+            if d > dmax:
+                dmax, idx = d, i
+        if dmax > eps:
+            keep[idx] = True
+            stack.append((i0, idx))
+            stack.append((idx, i1))
+    return [p for p, k in zip(pts, keep) if k]
+
+
+def clean_paths(paths: list[Polyline]) -> list[Polyline]:
+    out: list[Polyline] = []
+    for pl in paths:
+        pts = []
+        for p in pl.pts:
+            if not pts or math.dist(p, pts[-1]) > 1e-9:
+                pts.append(p)
+        closed = pl.closed
+        if closed and len(pts) > 2 and math.dist(pts[0], pts[-1]) <= 1e-9:
+            pts = pts[:-1]
+        if len(pts) < 2:
+            continue
+        if SIMPLIFY > 0:
+            if closed and len(pts) > 3:
+                core = _rdp(pts + [pts[0]], SIMPLIFY)[:-1]
+                pts = core if len(core) >= 3 else pts
+            else:
+                pts = _rdp(pts, SIMPLIFY)
+        # zu kurze Teilstuecke entfernen (Endpunkt bleibt erhalten)
+        pruned = [pts[0]]
+        for p in pts[1:]:
+            if math.dist(p, pruned[-1]) >= MIN_SEGMENT:
+                pruned.append(p)
+        if len(pruned) >= 2 and math.dist(pruned[-1], pts[-1]) > 1e-9:
+            if math.dist(pruned[-1], pts[-1]) < MIN_SEGMENT:
+                pruned[-1] = pts[-1]
+            else:
+                pruned.append(pts[-1])
+        if len(pruned) < 2 or Polyline(pruned).length < MIN_SEGMENT:
+            continue
+        out.append(Polyline(pruned, closed=closed, dash=pl.dash))
+    return out
+
+
+def expand_dashes(paths: list[Polyline]) -> list[Polyline]:
+    """Gestrichelte Pfade in einzelne Striche zerlegen (Strichmuster in mm)."""
+    out: list[Polyline] = []
+    for pl in paths:
+        pattern = pl.dash
+        if not pattern or not any(d > 0 for d in pattern):
+            out.append(pl)
+            continue
+        pts = list(pl.pts)
+        if pl.closed and math.dist(pts[0], pts[-1]) > 1e-9:
+            pts.append(pts[0])
+        pi, remaining, on = 0, max(pattern[0], 1e-6), True
+        cur: list[tuple[float, float]] = [pts[0]]
+        for a, b in zip(pts, pts[1:]):
+            seg = math.dist(a, b)
+            if seg <= 1e-12:
+                continue
+            pos = 0.0
+            while pos < seg - 1e-12:
+                step = min(remaining, seg - pos)
+                pos += step
+                remaining -= step
+                p = (
+                    a[0] + (b[0] - a[0]) * min(pos / seg, 1.0),
+                    a[1] + (b[1] - a[1]) * min(pos / seg, 1.0),
+                )
+                if on:
+                    if not cur:
+                        cur = [a]
+                    cur.append(p)
+                if remaining <= 1e-9:
+                    # Musterwechsel exactly hier
+                    if on:
+                        if len(cur) >= 2:
+                            out.append(Polyline(cur))
+                        cur = []
+                    else:
+                        cur = [p]
+                    on = not on
+                    pi = (pi + 1) % len(pattern)
+                    remaining = max(pattern[pi], 1e-6)
+        if on and len(cur) >= 2:
+            out.append(Polyline(cur))
+    return out
+
+
+def dedupe_paths(paths: list[Polyline], q: float = 0.05) -> list[Polyline]:
+    seen: set[tuple] = set()
+    out: list[Polyline] = []
+    for pl in paths:
+        pts = pl.pts + (
+            [pl.pts[0]] if pl.closed and math.dist(pl.pts[0], pl.pts[-1]) > 1e-9 else []
+        )
+        a = (round(pts[0][0] / q), round(pts[0][1] / q))
+        b = (round(pts[-1][0] / q), round(pts[-1][1] / q))
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        key = (
+            min(a, b),
+            max(a, b),
+            round(sum(math.dist(p, q_) for p, q_ in zip(pts, pts[1:])) / q),
+            round(min(xs) / q),
+            round(max(xs) / q),
+            round(min(ys) / q),
+            round(max(ys) / q),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(pl)
+    return out
+
+
+def order_paths(paths: list[Polyline], start: tuple[float, float]) -> list[Polyline]:
+    """Greedy-Naechster-Nachbar; Pfade duerfen dafuer umgedreht werden."""
+    remaining = list(paths)
+    ordered: list[Polyline] = []
+    pos = start
+    while remaining:
+        best_i, best_rev, best_d = 0, False, float("inf")
+        for i, pl in enumerate(remaining):
+            d0 = math.dist(pos, pl.pts[0])
+            d1 = math.dist(pos, pl.pts[-1])
+            if d0 < best_d:
+                best_i, best_rev, best_d = i, False, d0
+            if d1 < best_d:
+                best_i, best_rev, best_d = i, True, d1
+        pl = remaining.pop(best_i)
+        if best_rev:
+            pl = Polyline(list(reversed(pl.pts)), closed=pl.closed, dash=pl.dash)
+        ordered.append(pl)
+        pos = pl.pts[-1]
+    return ordered
+
+
+def transform_to_bed(
+    paths: list[Polyline], page: PageInfo
+) -> tuple[list[Polyline], float, float]:
+    """PDF/SVG-mm (y nach unten) -> Bettkoordinaten (y nach hinten), inkl. Skalierung."""
+    rot = int(round(ROTATE_DEG)) % 360
+    if rot not in (0, 90, 180, 270):
+        raise SystemExit(f"ROTATE_DEG={ROTATE_DEG} nicht unterstuetzt (0/90/180/270)")
+
+    w, h = page.width_mm, page.height_mm
+    if rot in (90, 270):
+        w, h = h, w
+
+    out_w, out_h = w * SCALE, h * SCALE
+    if CENTER_ON_BED:
+        ox = (BED_X - out_w) / 2.0
+        oy = (BED_Y - out_h) / 2.0
+    else:
+        ox, oy = OFFSET_X, OFFSET_Y
+
+    def conv(p: tuple[float, float]) -> tuple[float, float]:
+        x, y = p
+        if rot == 90:  # 90 Grad im Uhrzeigersinn
+            x, y = page.height_mm - y, x
+        elif rot == 180:
+            x, y = page.width_mm - x, page.height_mm - y
+        elif rot == 270:  # 90 Grad gegen den Uhrzeigersinn
+            x, y = y, page.width_mm - x
+        if MIRROR_X:
+            x = w - x
+        return (ox + x * SCALE, oy + (h - y) * SCALE)
+
+    result = [
+        Polyline(
+            [conv(p) for p in pl.pts],
+            pl.closed,
+            dash=tuple(d * SCALE for d in pl.dash) if pl.dash else None,
+        )
+        for pl in paths
+    ]
+    return result, ox, oy
+
+
+# -----------------------------------------------------------------------------
+#  PDF -> SVG
+# -----------------------------------------------------------------------------
+def pdf_to_svg(pdf_path: str, page_no: int) -> tuple[str, int]:
+    try:
+        import pymupdf  # type: ignore
+    except ImportError:
+        sys.exit(
+            "Fehler: PyMuPDF fehlt (nur fuer PDF-Eingabe noetig).\n"
+            "  Installation in einer virtuellen Umgebung:\n"
+            "    python3 -m venv .venv\n"
+            "    .venv/bin/python -m pip install pymupdf\n"
+            "    .venv/bin/python pdf2gcode.py eingabe.pdf\n"
+            "  Oder mit uv ohne venv:\n"
+            "    uv run --with pymupdf pdf2gcode.py eingabe.pdf"
+        )
+    with pymupdf.open(pdf_path) as doc:
+        if page_no < 1 or page_no > doc.page_count:
+            sys.exit(
+                f"Fehler: Seite {page_no} existiert nicht (PDF hat {doc.page_count})."
+            )
+        page = doc[page_no - 1]
+        svg = page.get_svg_image(text_as_path=True)
+        return svg, doc.page_count
+
+
+# -----------------------------------------------------------------------------
+#  G-Code
+# -----------------------------------------------------------------------------
+def fmt(v: float, nd: int = 3) -> str:
+    if nd == 0:
+        return f"{v:.0f}"
+    s = f"{v:.{nd}f}".rstrip("0").rstrip(".")
+    return "0" if s in ("-0", "") else s
+
+
+def check_z() -> None:
+    if Z_LIFT <= Z_DRAW:
+        raise SystemExit(
+            "Fehler: Z_LIFT muss groesser als Z_DRAW sein (Stift muss frei laufen)."
+        )
+    if Z_PARK < Z_LIFT:
+        raise SystemExit("Fehler: Z_PARK darf nicht kleiner als Z_LIFT sein.")
+    if Z_DRAW < -0.5:
+        raise SystemExit("Fehler: Z_DRAW ist unplausibel (negativ).")
+
+
+def check_bounds(paths: list[Polyline]) -> tuple[float, float, float, float]:
+    xs = [p[0] for pl in paths for p in pl.pts]
+    ys = [p[1] for pl in paths for p in pl.pts]
+    if not xs:
+        raise SystemExit("Fehler: keine zeichenbaren Pfade gefunden.")
+    bb = (min(xs), min(ys), max(xs), max(ys))
+    if not ALLOW_OUT_OF_BOUNDS:
+        if (
+            bb[0] < -0.01
+            or bb[1] < -0.01
+            or bb[2] > BED_X + 0.01
+            or bb[3] > BED_Y + 0.01
+        ):
+            raise SystemExit(
+                "Fehler: Zeichnung liegt ausserhalb des Verfahrbereichs "
+                f"({bb[0]:.1f},{bb[1]:.1f}) - ({bb[2]:.1f},{bb[3]:.1f}) mm bei Bett "
+                f"{BED_X:.0f}x{BED_Y:.0f} mm.\n"
+                "Tipp: --scale kleiner waehlen oder --allow-out-of-bounds setzen."
+            )
+    return bb
+
+
+def build_gcode(paths: list[Polyline], start: tuple[float, float], meta: dict) -> str:
+    L: list[str] = []
+    draw_len = sum(pl.length for pl in paths)
+
+    def path_pts(pl: Polyline) -> list[tuple[float, float]]:
+        if pl.closed and math.dist(pl.pts[0], pl.pts[-1]) > 1e-9:
+            return pl.pts + [pl.pts[0]]
+        return pl.pts
+
+    # Verfahrweg vorab bestimmen (fuer Statistik im Header)
+    travel_len = 0.0
+    pos = start
+    for pl in paths:
+        pts = path_pts(pl)
+        travel_len += math.dist(pos, pts[0])
+        pos = pts[-1]
+    est_min = draw_len / max(F_DRAW, 1.0) + travel_len / max(F_TRAVEL, 1.0)
+
+    L.append("; ============================================================")
+    L.append(";  Pen plotter G-code  |  Marlin  |  Ender 5 Pro")
+    L.append(
+        f";  Source   : {meta['source']}"
+        + (f"  (page {meta['page']})" if meta["page"] else "")
+    )
+    L.append(f";  Created  : {_dt.datetime.now():%Y-%m-%d %H:%M}")
+    L.append(
+        f";  Page     : {meta['page_w']:.1f} x {meta['page_h']:.1f} mm"
+        f"   scale {SCALE:g}   rotation {int(ROTATE_DEG) % 360} deg"
+    )
+    L.append(f";  Placement: origin {meta['ox']:.2f} / {meta['oy']:.2f} mm")
+    L.append(
+        f";  Paths    : {len(paths)}   draw {draw_len / 1000:.2f} m"
+        f"   travel {travel_len / 1000:.2f} m   est. {est_min:.1f} min"
+    )
+    L.append(
+        f";  Params   : Z_DRAW={fmt(Z_DRAW)}  Z_LIFT={fmt(Z_LIFT)}"
+        f"  F_DRAW={fmt(F_DRAW, 0)}  F_TRAVEL={fmt(F_TRAVEL, 0)}"
+    )
+    L.append(";  Notes    : pen is lifted before every travel move;")
+    L.append(";             Z=0 is the paper surface, Z_DRAW touches the paper.")
+    L.append("; ============================================================")
+    L.append("G21 ; units = millimeters")
+    L.append("G90 ; absolute positioning")
+    L.append("G94 ; feedrate = mm per minute")
+    for raw in HOME_CMD.splitlines():
+        line = raw.split(";")[0].strip()
+        if line:
+            L.append(f"{line} ; home")
+    L.append(f"G0 Z{fmt(Z_LIFT)} F{fmt(Z_FEED, 0)} ; pen UP before any XY move")
+    L.append(
+        f"G0 X{fmt(start[0])} Y{fmt(start[1])} F{fmt(F_TRAVEL, 0)} ; move to start, pen up"
+    )
+
+    cur_f: float | None = F_TRAVEL
+    pen_down = False
+    pos = start
+
+    def travel(x: float, y: float) -> None:
+        nonlocal cur_f, pos
+        L.append(
+            f"G0 X{fmt(x)} Y{fmt(y)}"
+            + (f" F{fmt(F_TRAVEL, 0)}" if cur_f != F_TRAVEL else "")
+        )
+        cur_f = F_TRAVEL
+        pos = (x, y)
+
+    def pen(z: float, comment: str) -> None:
+        nonlocal cur_f
+        L.append(f"G1 Z{fmt(z)} F{fmt(Z_FEED, 0)} ; {comment}")
+        cur_f = None  # Vorschub ist jetzt Z -> naechster XY-Move setzt F neu
+
+    for pl in paths:
+        pts = path_pts(pl)
+        if math.dist(pos, pts[0]) > 1e-6:
+            if pen_down:
+                L.append(f"G1 Z{fmt(Z_LIFT)} F{fmt(Z_FEED, 0)} ; pen UP")
+                pen_down = False
+                cur_f = None
+            travel(pts[0][0], pts[0][1])
+        if not pen_down:
+            pen(Z_DRAW, "pen DOWN")
+            pen_down = True
+            if PEN_DWELL_MS > 0:
+                L.append(f"G4 P{PEN_DWELL_MS}")
+        if cur_f != F_DRAW:
+            L.append(f"G1 F{fmt(F_DRAW, 0)}")
+            cur_f = F_DRAW
+        for x, y in pts[1:]:
+            L.append(f"G1 X{fmt(x)} Y{fmt(y)}")
+        pos = pts[-1]
+
+    if pen_down:
+        L.append(f"G1 Z{fmt(Z_LIFT)} F{fmt(Z_FEED, 0)} ; pen UP")
+    L.append(f"G0 Z{fmt(Z_PARK)} F{fmt(Z_FEED, 0)} ; pen raised for removal")
+    if PARK:
+        L.append(f"G0 X{fmt(PARK_X)} Y{fmt(PARK_Y)} F{fmt(F_TRAVEL, 0)} ; park")
+    L.append("M400 ; wait for moves to finish")
+    if MOTORS_OFF:
+        L.append("M84 ; steppers off")
+    L.append("; End of job")
+    return "\n".join(L) + "\n"
+
+
+# -----------------------------------------------------------------------------
+#  Vorschau (SVG der Werkzeugwege)
+# -----------------------------------------------------------------------------
+def write_preview(
+    paths: list[Polyline], start: tuple[float, float], out_path: str
+) -> None:
+    def yy(y: float) -> float:
+        return BED_Y - y
+
+    parts = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{BED_X}mm" height="{BED_Y}mm" '
+            f'viewBox="0 0 {BED_X} {BED_Y}">'
+        ),
+        f'<rect x="0" y="0" width="{BED_X}" height="{BED_Y}" fill="#f7f7f7" stroke="#bbbbbb" stroke-width="0.3"/>',
+    ]
+    pos = start
+    for pl in paths:
+        pts = pl.pts + (
+            [pl.pts[0]] if pl.closed and math.dist(pl.pts[0], pl.pts[-1]) > 1e-9 else []
+        )
+        parts.append(
+            f'<line x1="{pos[0]:.3f}" y1="{yy(pos[1]):.3f}" x2="{pts[0][0]:.3f}" '
+            f'y2="{yy(pts[0][1]):.3f}" stroke="#ee4444" stroke-width="0.12" '
+            f'stroke-dasharray="1,1"/>'
+        )
+        d = " ".join(
+            f"{'M' if i == 0 else 'L'}{x:.3f} {yy(y):.3f}"
+            for i, (x, y) in enumerate(pts)
+        )
+        parts.append(
+            f'<path d="{d}" fill="none" stroke="#111111" stroke-width="0.25" '
+            f'stroke-linecap="round" stroke-linejoin="round"/>'
+        )
+        pos = pts[-1]
+    parts.append("</svg>")
+    with open(out_path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(parts))
+
+
+# -----------------------------------------------------------------------------
+#  Hauptprogramm
+# -----------------------------------------------------------------------------
+def main(argv: list[str] | None = None) -> int:
+    global Z_DRAW, Z_LIFT, Z_PARK, Z_FEED, F_DRAW, F_TRAVEL, SCALE, OFFSET_X, OFFSET_Y
+    global CENTER_ON_BED, HATCH, SIMPLIFY, ORDER, ALLOW_OUT_OF_BOUNDS, MIRROR_X, ROTATE_DEG
+    global HOME_CMD, PARK, HATCH_SPACING, DASHES, MOTORS_OFF
+
+    ap = argparse.ArgumentParser(
+        description="PDF/SVG -> G-Code fuer Stiftplotter (Marlin, Ender 5 Pro). "
+        "Die Standardwerte stehen oben im Skript.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    ap.add_argument("input", help="Eingabedatei (.pdf oder .svg)")
+    ap.add_argument("-o", "--output", help="Ziel-G-Code (Default: <input>.gcode)")
+    ap.add_argument(
+        "-p", "--page", type=int, default=1, help="Seite der PDF (1-basiert)"
+    )
+    ap.add_argument("--z-draw", type=float, help="Stift auf Papier (mm)")
+    ap.add_argument("--z-lift", type=float, help="Stift angehoben (mm)")
+    ap.add_argument("--z-park", type=float, help="Stift am Ende angehoben (mm)")
+    ap.add_argument("--z-feed", type=float, help="Z-Vorschub (mm/min)")
+    ap.add_argument("--f-draw", type=float, help="Zeichenvorschub (mm/min)")
+    ap.add_argument("--f-travel", type=float, help="Verfahrvorschub (mm/min)")
+    ap.add_argument("--scale", type=float, help="Skalierung der Zeichnung")
+    ap.add_argument(
+        "--offset-x", type=float, help="Rand links (mm), deaktiviert Zentrierung"
+    )
+    ap.add_argument(
+        "--offset-y", type=float, help="Rand vorn (mm), deaktiviert Zentrierung"
+    )
+    ap.add_argument(
+        "--center", dest="center", action="store_true", help="auf Bett zentrieren"
+    )
+    ap.add_argument(
+        "--no-center", dest="center", action="store_false", help="Offsets verwenden"
+    )
+    ap.set_defaults(center=None)
+    ap.add_argument(
+        "--rotate", type=float, choices=[0, 90, 180, 270], help="Drehung (Grad)"
+    )
+    ap.add_argument("--mirror-x", action="store_true", help="horizontal spiegeln")
+    ap.add_argument(
+        "--hatch",
+        nargs="?",
+        const=0.8,
+        type=float,
+        metavar="MM",
+        help="Fuellungen schraffieren (Abstand in mm)",
+    )
+    ap.add_argument("--simplify", type=float, help="Punkte-Reduktion (mm), 0 = aus")
+    ap.add_argument(
+        "--dashes",
+        dest="dashes",
+        action="store_true",
+        help="gestrichelte Linien als Striche zeichnen",
+    )
+    ap.add_argument(
+        "--no-dashes",
+        dest="dashes",
+        action="store_false",
+        help="alle Linien durchgezogen zeichnen",
+    )
+    ap.set_defaults(dashes=None)
+    ap.add_argument(
+        "--order", choices=["nearest", "source"], help="Reihenfolge der Pfade"
+    )
+    ap.add_argument(
+        "--allow-out-of-bounds",
+        action="store_true",
+        help="Koordinaten ausserhalb des Betts zulassen",
+    )
+    ap.add_argument(
+        "--no-home", action="store_true", help="kein G28 (Maschine ist schon gehomed)"
+    )
+    ap.add_argument(
+        "--motors-off", action="store_true", help="am Ende M84 (Motoren aus)"
+    )
+    ap.add_argument("--park", dest="park", action="store_true", help="am Ende parken")
+    ap.add_argument("--no-park", dest="park", action="store_false", help="nicht parken")
+    ap.set_defaults(park=None)
+    ap.add_argument(
+        "--preview",
+        nargs="?",
+        const=True,
+        metavar="SVG",
+        help="Vorschau-SVG der Werkzeugwege schreiben",
+    )
+    ap.add_argument("--verbose", "-v", action="store_true", help="Details ausgeben")
+    args = ap.parse_args(argv)
+
+    if args.z_draw is not None:
+        Z_DRAW = args.z_draw
+    if args.z_lift is not None:
+        Z_LIFT = args.z_lift
+    if args.z_park is not None:
+        Z_PARK = args.z_park
+    if args.z_feed is not None:
+        Z_FEED = args.z_feed
+    if args.no_home:
+        HOME_CMD = ""
+    if args.motors_off:
+        MOTORS_OFF = True
+    if args.park is not None:
+        PARK = args.park
+    if args.f_draw is not None:
+        F_DRAW = args.f_draw
+    if args.f_travel is not None:
+        F_TRAVEL = args.f_travel
+    if args.scale is not None:
+        SCALE = args.scale
+    if args.offset_x is not None:
+        OFFSET_X = args.offset_x
+        CENTER_ON_BED = False
+    if args.offset_y is not None:
+        OFFSET_Y = args.offset_y
+        CENTER_ON_BED = False
+    if args.center is not None:
+        CENTER_ON_BED = args.center
+    if args.rotate is not None:
+        ROTATE_DEG = args.rotate
+    if args.mirror_x:
+        MIRROR_X = True
+    if args.hatch is not None:
+        HATCH = True
+        HATCH_SPACING = args.hatch
+    if args.simplify is not None:
+        SIMPLIFY = args.simplify
+    if args.dashes is not None:
+        DASHES = args.dashes
+    if args.order is not None:
+        ORDER = args.order
+    if args.allow_out_of_bounds:
+        ALLOW_OUT_OF_BOUNDS = True
+
+    check_z()
+
+    src = args.input
+    if not os.path.isfile(src):
+        raise SystemExit(f"Fehler: Datei nicht gefunden: {src}")
+    ext = os.path.splitext(src)[1].lower()
+    out_path = args.output or os.path.splitext(src)[0] + ".gcode"
+
+    if ext == ".pdf":
+        svg_text, n_pages = pdf_to_svg(src, args.page)
+        if n_pages > 1:
+            print(f"Hinweis: PDF hat {n_pages} Seiten, verarbeite Seite {args.page}.")
+        page_label = str(args.page)
+    elif ext in (".svg", ".svgz"):
+        with open(src, "r", encoding="utf-8") as fh:
+            svg_text = fh.read()
+        page_label = ""
+    else:
+        raise SystemExit("Fehler: nur .pdf und .svg werden unterstuetzt.")
+
+    reader = SvgReader(toc_mm=CURVE_TOLERANCE)
+    reader.read(svg_text)
+    page = PageInfo(reader.page_w, reader.page_h, list(reader.warnings))
+
+    paths = clean_paths(reader.paths)
+    n_raw = len(paths)
+    if DEDUPE:
+        paths = dedupe_paths(paths)
+    if not paths:
+        raise SystemExit(
+            "Fehler: keine zeichenbaren Pfade gefunden "
+            "(nur Rasterbilder/Text ohne Pfade?)."
+        )
+    paths, ox, oy = transform_to_bed(paths, page)
+    if DASHES:
+        paths = expand_dashes(paths)
+
+    if ORDER == "nearest":
+        seed = (
+            (
+                START_X
+                if START_X is not None
+                else min(p[0] for pl in paths for p in pl.pts)
+            ),
+            (
+                START_Y
+                if START_Y is not None
+                else min(p[1] for pl in paths for p in pl.pts)
+            ),
+        )
+        paths = order_paths(paths, seed)
+        # Startpunkt = Anfang des ersten Pfads, damit keine Leerfahrt entsteht
+        start = (
+            START_X if START_X is not None else paths[0].pts[0][0],
+            START_Y if START_Y is not None else paths[0].pts[0][1],
+        )
+    else:
+        start = (
+            START_X if START_X is not None else paths[0].pts[0][0],
+            START_Y if START_Y is not None else paths[0].pts[0][1],
+        )
+
+    bb = check_bounds(paths)
+
+    meta = dict(
+        source=os.path.basename(src),
+        page=page_label,
+        page_w=page.width_mm,
+        page_h=page.height_mm,
+        ox=ox,
+        oy=oy,
+    )
+    gcode = build_gcode(paths, start, meta)
+
+    with open(out_path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(gcode)
+
+    if args.preview:
+        prev = (
+            args.preview
+            if isinstance(args.preview, str)
+            else os.path.splitext(out_path)[0] + ".preview.svg"
+        )
+        write_preview(paths, start, prev)
+    else:
+        prev = None
+
+    draw_len = sum(pl.length for pl in paths)
+    print(f"OK  {os.path.basename(src)} -> {os.path.basename(out_path)}")
+    print(
+        f"    Seite {page.width_mm:.1f} x {page.height_mm:.1f} mm | "
+        f"{len(paths)} Pfade ({n_raw} vor Dedupe) | Zeichenweg {draw_len / 1000:.2f} m"
+    )
+    print(
+        f"    Bounding-Box: X {bb[0]:.1f}..{bb[2]:.1f}  Y {bb[1]:.1f}..{bb[3]:.1f} mm "
+        f"(Bett {BED_X:.0f}x{BED_Y:.0f})"
+    )
+    if prev:
+        print(f"    Vorschau: {prev}")
+    for w in page.warnings:
+        print(f"    ! {w}")
+    if args.verbose:
+        print(
+            f"    Z_DRAW={Z_DRAW}  Z_LIFT={Z_LIFT}  F_DRAW={F_DRAW}  F_TRAVEL={F_TRAVEL}"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
