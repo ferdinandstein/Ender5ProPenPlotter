@@ -54,8 +54,8 @@ lassen sich zusätzlich über Kommandozeilen-Optionen überschreiben.
 
 | Parameter | Bedeutung | Standard |
 |---|---|---|
-| `Z_DRAW` | Z, bei der der Stift das Papier berührt | `1.00` mm |
-| `Z_LIFT` | Z für alle Verfahrwege (Stift oben) | `4.00` mm |
+| `Z_DRAW` | Z, bei der der Stift das Papier berührt | `0.00` mm |
+| `Z_LIFT` | Z für alle Verfahrwege (Stift oben) | `1.00` mm (empfohlen: 3–5) |
 | `Z_PARK` | Z am Job-Ende (Stift frei zum Abnehmen) | `50.00` mm |
 | `Z_FEED` | Vorschub für Z-Bewegungen | `600` mm/min |
 | `F_DRAW` | Zeichengeschwindigkeit | `1800` mm/min (30 mm/s) |
@@ -64,7 +64,7 @@ lassen sich zusätzlich über Kommandozeilen-Optionen überschreiben.
 | `PEN_WIDTH` | physische Strichbreite der Stiftspitze | `0.5` mm |
 | `CENTERLINE` | dünne Füllungen als Mittellinie plotten | an |
 | `BED_X`, `BED_Y` | Verfahrbereich (Ender 5 Pro) | `220` × `220` mm |
-| `HOME_CMD` | Homing-Befehl(e), eine Zeile pro Befehl | `G28` |
+| `HOME_CMD` | Homing-Befehl(e), eine Zeile pro Befehl | `G28 X Y` + `G92 Z0` |
 | `SCALE`, `OFFSET_X/Y`, `CENTER_ON_BED` | Platzierung auf dem Bett | 1.0 / zentriert |
 | `ROTATE_DEG`, `MIRROR_X` | Drehen / Spiegeln | 0 / aus |
 | `CURVE_TOLERANCE` | max. Abweichung beim Abflachen von Kurven | `0.05` mm |
@@ -156,20 +156,66 @@ Zusätzlich prüft das Skript vor dem Schreiben:
   beginnt, wo der vorige endet, bleibt der Stift unten (kein Doppelzeichnen, kein
   unnötiges Tippen).
 
-### Wichtig: Z = 0 ist die Papieroberfläche
+### Wichtig: Z = 0 und der Startzustand
 
-`G28` fährt auch Z auf den Endstop, d. h. der Stift berührt beim Homing das Papier
-(so wie die Düse das Bett). Der Stifthalter muss deshalb so montiert sein, dass die
-Stiftspitze etwa auf Düsenhöhe liegt. Danach wird sofort auf `Z_LIFT` angehoben.
+Der G-Code benutzt **absolute Z-Koordinaten**. `G92` bewegt nichts, es sagt nur
+„die aktuelle Position ist jetzt Z = 0“. Entscheidend ist deshalb, **wo der
+Stift steht, wenn der Job startet**.
 
-Wer Z **nicht** homen will (z. B. weil der Stift länger ist):
+Mit der aktuellen Konfiguration
 
-1. `HOME_CMD = "G28 X Y\nG92 Z0"` setzen (oder `--no-home`, wenn schon gehomed),
-2. Stift manuell auf das Papier absenken, Position als Z = 0 deklarieren (`G92 Z0`),
-3. `Z_DRAW` = 0.2–0.4 mm, `Z_LIFT` = 2–5 mm.
+```python
+HOME_CMD = "G28 X Y\nG92 Z0"
+Z_DRAW = 0.00
+Z_LIFT = 1.00
+```
 
-`Z_DRAW` am besten empirisch ermitteln: Stift vorsichtig absenken, bis er das Papier
-gerade berührt, und die angezeigte Z-Position übernehmen.
+sieht der Anfang des G-Codes so aus:
+
+```
+G28 X Y    ; X/Y homen, Z bleibt unverändert
+G92 Z0     ; aktuelle Stiftposition = Papier = Z 0
+G0 Z1      ; Stift 1 mm anheben
+G0 X… Y…   ; zum Startpunkt fahren
+G1 Z0      ; Stift absenken (Papier)
+```
+
+**Ja, du musst den Job mit dem Stift auf dem Papier starten.** Genau in dem
+Moment, in dem `G92 Z0` läuft, wird die Papieroberfläche zu Z = 0. Startest du
+mit angehobenem Stift, wird diese Höhe zu Z = 0 – und `G1 Z0` drückt den Stift
+um die Hubhöhe nach unten ins Papier/Bett.
+
+Zwei Nachteile dieser Reihenfolge:
+
+* `G28 X Y` läuft, **während der Stift schon aufliegt** – er schleift beim Homen
+  über das Bett (Kratzer, verbogene Spitze, eingerissenes Papier).
+* `Z_LIFT = 1` mm ist sehr knapp; welliges Papier, Klebeband oder Klammern
+  können den Stift beim Verfahren erfassen. 3–5 mm sind sicherer.
+
+**Sicherer Ablauf (empfohlen):**
+
+1. `HOME_CMD = ""` setzen (oder den Job mit `--no-home` starten).
+2. Stift **anheben**, dann X/Y homen: `G28 X Y`.
+3. X/Y über das Papier fahren und den Stift vorsichtig bis zum Papier absenken.
+4. `G92 Z0` senden – Papier ist jetzt Z = 0.
+5. Job starten, z. B.:
+
+   ```bash
+   uv run --locked pdf2gcode.py zeichnung.pdf --no-home --z-draw 0 --z-lift 4
+   ```
+
+   Der erste Befehl ist `G0 Z4`: Der Stift hebt sich, **bevor** er fährt.
+
+**Variante mit vollständigem Homing:** `HOME_CMD = "G28"` (alle Achsen). Dann
+fährt auch Z auf den Endstop, und `Z_DRAW` ist die Z-Position, bei der der Stift
+das Papier berührt (z. B. `1.0` mm, wenn die Spitze 1 mm unter der Düse liegt).
+Voraussetzung: Der Stifthalter ist so montiert, dass der Stift beim Homing nicht
+ins Bett gedrückt wird.
+
+`Z_DRAW` ggf. leicht negativ wählen (z. B. `-0.1`), wenn der Stift bei Z = 0
+aufliegt und der Halter etwas Andruck braucht; der Konverter erlaubt Werte bis
+`-0.5`. Bei einem federnden Stifthalter sind kleine negative Werte meist
+besser als positive.
 
 ## Was konvertiert wird
 

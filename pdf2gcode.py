@@ -36,8 +36,8 @@ from dataclasses import dataclass, field
 # =============================================================================
 
 # --- Stift / Z-Achse ---------------------------------------------------------
-Z_DRAW = 1.00  # Stift auf dem Papier (Z beim Zeichnen)
-Z_LIFT = 4.00  # Stift angehoben (Z fuer alle Verfahrwege)
+Z_DRAW = 0.00  # Stift auf dem Papier (Z beim Zeichnen)
+Z_LIFT = 1.00  # Stift angehoben (Z fuer alle Verfahrwege)
 Z_PARK = 50.00  # Stift am Job-Ende anheben (Freigabe zum Abnehmen)
 Z_FEED = 600  # Vorschub fuer Z-Bewegungen (mm/min) -> 10 mm/s
 PEN_DWELL_MS = 0  # optionales Warten nach Stift-Absenken/-Anheben (ms)
@@ -49,9 +49,14 @@ F_TRAVEL = 5000  # Verfahrgeschwindigkeit (mm/min)  -> 83 mm/s
 # --- Maschine (Ender 5 Pro) --------------------------------------------------
 BED_X = 220.0  # nutzbarer Verfahrbereich X (mm)
 BED_Y = 220.0  # nutzbarer Verfahrbereich Y (mm)
-HOME_CMD = "G28"  # Homing-Befehl(e), pro Zeile ein Befehl (";" = Kommentar).
-# "G28" = alle Achsen. Wer Z NICHT homen will:
-#   "G28 X Y\nG92 Z0"  (Achtung: Pen muss exakt passen!)
+HOME_CMD = (
+    "G28 X Y\nG92 Z0"  # Homing-Befehl(e), pro Zeile ein Befehl (";" = Kommentar).
+)
+# "G28" = alle Achsen. "G28 X Y\nG92 Z0" homed nur X/Y und setzt die aktuelle
+# Stiftposition als Z=0. Dann muss der Stift beim Start dort stehen, wo Z_DRAW
+# gilt (bei Z_DRAW=0 also auf dem Papier). Achtung: G28 X Y laeuft noch mit
+# abgesenktem Stift -> Schleifspuren. Sicherer: X/Y vorher mit angehobenem
+# Stift homen, Stift aufs Papier, G92 Z0, dann den Job mit --no-home starten.
 START_X = None  # Startpunkt vor dem ersten Pfad (None = erster Pfadpunkt)
 START_Y = None
 PARK = False  # Nach dem Zeichnen zu PARK_X/PARK_Y fahren?
