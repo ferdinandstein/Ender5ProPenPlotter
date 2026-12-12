@@ -84,8 +84,8 @@ CENTERLINE = True  # duenne Fuellungen (Buchstaben) als Mittellinie plotten
 
 # --- Pfadaufbereitung --------------------------------------------------------
 CURVE_TOLERANCE = 0.05  # max. Abweichung beim Abflachen von Kurven (mm)
-SIMPLIFY = 0.03  # Punkte-Reduktion (Ramer-Douglas-Peucker, mm); 0 = aus
-MIN_SEGMENT = 0.05  # kuerzere Teilstuecke verwerfen (mm)
+SIMPLIFY = 0.01  # Punkte-Reduktion (Ramer-Douglas-Peucker, mm); 0 = aus
+MIN_SEGMENT = 0.01  # kuerzere Teilstuecke verwerfen (mm)
 ORDER = "nearest"  # "nearest" = kurze Wege, "source" = PDF-Reihenfolge
 DEDUPE = True  # identische Pfade nur einmal zeichnen
 DASHES = False  # gestrichelte Linien als Striche zeichnen (sonst durchgezogen)
@@ -1045,16 +1045,10 @@ def _thin(mask):
     return img[1:-1, 1:-1].astype(bool)
 
 
-def _vectorize_skeleton(skel, x0: float, y0: float, res: float) -> list[Polyline]:
-    """Skelettpixel zu Polylinien verbinden (8-Nachbarschaft, Sporne entfernen)."""
-    np = _numpy()
-    pix = {(int(r), int(c)) for r, c in np.argwhere(skel)}
-    if not pix:
-        return []
-
-    # Zusammenhangskomponenten; sehr kleine Komponenten werden zum Punkt.
-    unseen = set(pix)
+def _components(pixels: set[tuple[int, int]]) -> list[list[tuple[int, int]]]:
+    """Zusammenhangskomponenten einer Pixelmenge (8-Nachbarschaft)."""
     comps: list[list[tuple[int, int]]] = []
+    unseen = set(pixels)
     while unseen:
         p = unseen.pop()
         comp = [p]
@@ -1071,6 +1065,32 @@ def _vectorize_skeleton(skel, x0: float, y0: float, res: float) -> list[Polyline
                         comp.append(q)
                         stack.append(q)
         comps.append(comp)
+    return comps
+
+
+def _dot_polyline(x: float, y: float) -> Polyline:
+    """Kurzer Stich, der mit dem Stift als Punkt erscheint."""
+    dot_len = max(MIN_SEGMENT * 1.2, 0.06)
+    return Polyline([(x - dot_len / 2, y), (x + dot_len / 2, y)])
+
+
+def _vectorize_skeleton(
+    skel,
+    x0: float,
+    y0: float,
+    res: float,
+    dot_centers: list[tuple[float, float]] | None = None,
+) -> list[Polyline]:
+    """Skelettpixel zu Polylinien verbinden (8-Nachbarschaft, Sporne entfernen)."""
+    np = _numpy()
+    out = [_dot_polyline(x, y) for x, y in (dot_centers or ())]
+
+    pix = {(int(r), int(c)) for r, c in np.argwhere(skel)}
+    if not pix:
+        return out
+
+    # Zusammenhangskomponenten; sehr kleine Komponenten werden zum Punkt.
+    comps = _components(pix)
 
     dots: list[list[tuple[int, int]]] = []
     big: set[tuple[int, int]] = set()
@@ -1127,7 +1147,7 @@ def _vectorize_skeleton(skel, x0: float, y0: float, res: float) -> list[Polyline
                     raw.append(walk(p, q))
                     break
 
-    out: list[Polyline] = []
+    out: list[Polyline] = [_dot_polyline(x, y) for x, y in (dot_centers or ())]
     for path in raw:
         raw_mm = [(x0 + (c + 0.5) * res, y0 + (r + 0.5) * res) for r, c in path]
         length = sum(math.dist(a, b) for a, b in zip(raw_mm, raw_mm[1:]))
@@ -1142,13 +1162,10 @@ def _vectorize_skeleton(skel, x0: float, y0: float, res: float) -> list[Polyline
         out.append(Polyline(mm, closed=closed))
 
     # Punkte (i-Punkte, Satzzeichen) als kurzer Stich, damit sie nicht verschwinden.
-    dot_len = max(MIN_SEGMENT * 1.2, 0.06)
     for comp in dots:
         r = sum(p[0] for p in comp) / len(comp)
         c = sum(p[1] for p in comp) / len(comp)
-        x = x0 + (c + 0.5) * res
-        y = y0 + (r + 0.5) * res
-        out.append(Polyline([(x - dot_len / 2, y), (x + dot_len / 2, y)]))
+        out.append(_dot_polyline(x0 + (c + 0.5) * res, y0 + (r + 0.5) * res))
     return out
 
 
@@ -1172,10 +1189,39 @@ def centerline_paths(
     mask = _rasterize_polygons(polys, xmin - pad, ymin - pad, res, w, h, even_odd)
     if not mask.any():
         return None
-    skel = _thin(mask)
-    if not skel.any():
-        return None
-    return _vectorize_skeleton(skel, xmin - pad, ymin - pad, res)
+
+    # i-Punkte und die Punkte von ä/ö/ü sind kleine, kompakte Inseln im Raster.
+    # Zhang-Suen loest solche Flaechen manchmal vollstaendig auf, und winzige
+    # Skelettpixel werden sonst als Sporn verworfen. Sie werden deshalb vor dem
+    # Thinning als Punkt gesichert.
+    np = _numpy()
+    dot_centers: list[tuple[float, float]] = []
+    dot_max_px = max(1.0, 1.5 * PEN_WIDTH) / res
+    filled = {(int(r), int(c)) for r, c in np.argwhere(mask)}
+    for comp in _components(filled):
+        rs = [p[0] for p in comp]
+        cs = [p[1] for p in comp]
+        if max(rs) - min(rs) + 1 > dot_max_px:
+            continue
+        if max(cs) - min(cs) + 1 > dot_max_px:
+            continue
+        dot_centers.append(
+            (
+                xmin - pad + (sum(cs) / len(cs) + 0.5) * res,
+                ymin - pad + (sum(rs) / len(rs) + 0.5) * res,
+            )
+        )
+        for r, c in comp:
+            mask[r, c] = False
+
+    if mask.any():
+        skel = _thin(mask)
+    else:
+        skel = mask
+    paths = _vectorize_skeleton(
+        skel, xmin - pad, ymin - pad, res, dot_centers=dot_centers
+    )
+    return paths or None
 
 
 # -----------------------------------------------------------------------------
