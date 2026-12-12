@@ -124,6 +124,45 @@ Für den Plot gilt: `PEN_WIDTH` an die tatsächliche Stiftspitze anpassen (z. B.
 0,3 mm für einen dünnen Fineliner, 0,8 mm für einen Marker). Die Vorschau zeigt
 dann bereits die richtige Strichdicke.
 
+## Platzierung und Ausrichtung auf dem Bett
+
+Standardmäßig (`CENTER_ON_BED = True`) wird die **PDF-Seite** auf dem 220 × 220 mm
+Bett zentriert – nicht die Tinten-Bounding-Box. Bei einer 200 × 200 mm Seite
+bleiben also rundum 10 mm Rand:
+
+```
+Bett 220 × 220            PDF-Seite 200 × 200
+┌────────────────────┐    ┌──────────────────┐
+│      10 mm         │    │                  │
+│   ┌────────────┐   │    │  ○ oben          │  ← PDF-Oberkante
+│   │            │   │    │                  │
+│ 10│  Zeichnung │10 │    │                  │
+│   │            │   │    │                  │
+│   └────────────┘   │    │  ○ unten         │  ← PDF-Unterkante
+│      10 mm         │    │                  │
+└────────────────────┘    └──────────────────┘
+```
+
+Die **Oberkante der PDF liegt hinten** auf dem Bett (also aus Sicht vor dem
+Drucker „oben“), die Unterkante vorn. Es wird weder gespiegelt noch um 90°
+gedreht (`MIRROR_X = False`, `ROTATE_DEG = 0`). Getestet mit einer Markierung an
+der PDF-Oberkante: Sie landet bei einer 200-mm-Seite bei Y ≈ 205 mm, die
+Unterkante bei Y ≈ 15 mm.
+
+Damit die Zeichnung auf dem Papier mittig sitzt, das Papier ebenfalls mittig
+aufs Bett legen/kleben. Die Zentrierung bezieht sich auf die PDF-Seite: Hat die
+PDF ungleichmäßige Ränder, ist die Tinte entsprechend verschoben.
+
+Ohne Zentrierung:
+
+```bash
+uv run --locked pdf2gcode.py zeichnung.pdf --no-center --offset-x 10 --offset-y 10
+```
+
+`OFFSET_X`/`OFFSET_Y` sind dann der Abstand der **linken unteren Seitenecke**
+vom Bett-Ursprung (vorn links). Die PDF-Oberkante liegt bei
+`OFFSET_Y + Seitenhöhe` (bei 200 mm Seite und Offset 10 also bei Y = 210 mm).
+
 ## Sicherheit: Start, Ende, Z-Höhen
 
 Der erzeugte G-Code ist so aufgebaut, dass der Stift **nie abgesenkt verfährt**:
