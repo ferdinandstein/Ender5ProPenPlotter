@@ -56,6 +56,7 @@ lassen sich zusätzlich über Kommandozeilen-Optionen überschreiben.
 |---|---|---|
 | `Z_DRAW` | Z, bei der der Stift das Papier berührt | `0.00` mm |
 | `Z_LIFT` | Z für alle Verfahrwege (Stift oben) | `1.00` mm (empfohlen: 3–5) |
+| `Z_PRE_HOME` | Bett vor dem Homen absenken (0 = aus) | `5.00` mm |
 | `Z_PARK` | Z am Job-Ende (Stift frei zum Abnehmen) | `50.00` mm |
 | `Z_FEED` | Vorschub für Z-Bewegungen | `600` mm/min |
 | `F_DRAW` | Zeichengeschwindigkeit | `1800` mm/min (30 mm/s) |
@@ -64,7 +65,7 @@ lassen sich zusätzlich über Kommandozeilen-Optionen überschreiben.
 | `PEN_WIDTH` | physische Strichbreite der Stiftspitze | `0.5` mm |
 | `CENTERLINE` | dünne Füllungen als Mittellinie plotten | an |
 | `BED_X`, `BED_Y` | Verfahrbereich (Ender 5 Pro) | `220` × `220` mm |
-| `HOME_CMD` | Homing-Befehl(e), eine Zeile pro Befehl | `G28 X Y` + `G92 Z0` |
+| `HOME_CMD` | Homing-Befehl(e), eine Zeile pro Befehl | `G28 X Y` |
 | `SCALE`, `OFFSET_X/Y`, `CENTER_ON_BED` | Platzierung auf dem Bett | 1.0 / zentriert |
 | `ROTATE_DEG`, `MIRROR_X` | Drehen / Spiegeln | 0 / aus |
 | `CURVE_TOLERANCE` | max. Abweichung beim Abflachen von Kurven | `0.05` mm |
@@ -80,7 +81,7 @@ lassen sich zusätzlich über Kommandozeilen-Optionen überschreiben.
 ```
 -o/--output DATEI      Ziel-Datei (Default: <input>.gcode)
 -p/--page N            Seite der PDF (Default: 1)
---z-draw / --z-lift / --z-park / --z-feed
+--z-draw / --z-lift / --z-park / --z-feed / --pre-home
 --f-draw / --f-travel
 --scale / --offset-x / --offset-y / --center / --no-center
 --rotate 0|90|180|270  --mirror-x
@@ -119,6 +120,10 @@ Das funktioniert für Füllungen, deren Strichdicke (abgeschätzt über
 fetter Titel oder eine große schwarze Fläche) bleiben als Umriss bzw. werden mit
 `--hatch` schraffiert. Mit `--no-centerline` lässt sich das alte Verhalten
 (Kontur innen und außen) erzwingen.
+
+Kleine Punkte (i-Punkte, die Pünktchen von ä/ö/ü, Satzzeichen) werden als kurzer
+Stich gesetzt und bleiben auch dann erhalten, wenn das Raster-Skelett sie
+sonst verlieren würde.
 
 Für den Plot gilt: `PEN_WIDTH` an die tatsächliche Stiftspitze anpassen (z. B.
 0,3 mm für einen dünnen Fineliner, 0,8 mm für einen Marker). Die Vorschau zeigt
@@ -171,13 +176,15 @@ Der erzeugte G-Code ist so aufgebaut, dass der Stift **nie abgesenkt verfährt**
 G21                ; Millimeter
 G90                ; absolute Koordinaten
 G94                ; Vorschub in mm/min
-G28                ; Homing (über HOME_CMD konfigurierbar)
-G0 Z4 F600         ; Stift sofort anheben – vor jeder XY-Bewegung
+G92 Z0             ; Startposition (Stift auf Papier) = Z 0
+G0 Z5 F600         ; Bett absenken (Z_PRE_HOME), Stift frei
+G28 X Y            ; Homing, ohne dass der Stift schleift
+G0 Z1 F600         ; Reisehöhe Z_LIFT
 G0 X30 Y15 F5000   ; mit angehobenem Stift zum Startpunkt
-G1 Z1 F600         ; Stift absenken
+G1 Z0 F600         ; Stift absenken
 G1 F1800
 G1 X… Y…           ; zeichnen
-G1 Z4 F600         ; Stift anheben
+G1 Z1 F600         ; Stift anheben
 …
 G0 Z50 F600        ; am Ende hoch anheben
 M400               ; Bewegungen abwarten
@@ -189,6 +196,7 @@ Drucker wird ausschließlich als Plotter mit Stifthalter benutzt.
 Zusätzlich prüft das Skript vor dem Schreiben:
 
 * `Z_LIFT` muss **größer als** `Z_DRAW` sein, `Z_PARK` nicht kleiner als `Z_LIFT`.
+  Bei aktivem `Z_PRE_HOME` muss auch dieser Wert über `Z_DRAW` liegen.
 * Alle Koordinaten müssen im Verfahrbereich liegen (`BED_X`/`BED_Y`) – sonst
   bricht der Konverter mit einer klaren Meldung ab, statt in die Endstops zu fahren.
 * Jeder Pfad wird vor dem Verfahren angehoben; nur wenn ein Pfad exakt dort
@@ -204,52 +212,43 @@ Stift steht, wenn der Job startet**.
 Mit der aktuellen Konfiguration
 
 ```python
-HOME_CMD = "G28 X Y\nG92 Z0"
 Z_DRAW = 0.00
 Z_LIFT = 1.00
+Z_PRE_HOME = 5.00
+HOME_CMD = "G28 X Y"
 ```
 
 sieht der Anfang des G-Codes so aus:
 
 ```
-G28 X Y    ; X/Y homen, Z bleibt unverändert
-G92 Z0     ; aktuelle Stiftposition = Papier = Z 0
-G0 Z1      ; Stift 1 mm anheben
+G92 Z0     ; Startposition (Stift auf Papier) = Z 0
+G0 Z5      ; Bett 5 mm absenken, Stift ist frei
+G28 X Y    ; X/Y homen, ohne dass der Stift schleift
+G0 Z1      ; auf Reisehöhe Z_LIFT
 G0 X… Y…   ; zum Startpunkt fahren
 G1 Z0      ; Stift absenken (Papier)
 ```
 
-**Ja, du musst den Job mit dem Stift auf dem Papier starten.** Genau in dem
-Moment, in dem `G92 Z0` läuft, wird die Papieroberfläche zu Z = 0. Startest du
-mit angehobenem Stift, wird diese Höhe zu Z = 0 – und `G1 Z0` drückt den Stift
-um die Hubhöhe nach unten ins Papier/Bett.
+**Der Job muss mit dem Stift auf dem Papier gestartet werden.** `G92 Z0` setzt
+die aktuelle Position auf 0 – das ist die Papieroberfläche. Danach senkt
+`Z_PRE_HOME` das Bett ab, **bevor** gehomed wird; der Stift schleift beim Homing
+also nicht über das Papier. Startest du dagegen mit angehobenem Stift, ist die
+Bezugshöhe falsch und `G1 Z0` drückt den Stift ins Papier.
 
-Zwei Nachteile dieser Reihenfolge:
+Wichtig: `Z_PRE_HOME` funktioniert nur, wenn `HOME_CMD` **nur X/Y** homed (also
+`G28 X Y`) und kein eigenes `G92` enthält. Das Skript bricht mit einer Meldung
+ab, wenn `HOME_CMD` Z homed oder `G92` enthält. `Z_PRE_HOME = 0` schaltet die
+Absenkung aus.
 
-* `G28 X Y` läuft, **während der Stift schon aufliegt** – er schleift beim Homen
-  über das Bett (Kratzer, verbogene Spitze, eingerissenes Papier).
-* `Z_LIFT = 1` mm ist sehr knapp; welliges Papier, Klebeband oder Klammern
-  können den Stift beim Verfahren erfassen. 3–5 mm sind sicherer.
+`Z_LIFT` ist die Höhe für alle Verfahrwege **nach** dem Homing. `1` mm ist sehr
+knapp; welliges Papier, Klebeband oder Klammern können den Stift erfassen –
+3–5 mm sind sicherer (z. B. `--z-lift 4`).
 
-**Sicherer Ablauf (empfohlen):**
-
-1. `HOME_CMD = ""` setzen (oder den Job mit `--no-home` starten).
-2. Stift **anheben**, dann X/Y homen: `G28 X Y`.
-3. X/Y über das Papier fahren und den Stift vorsichtig bis zum Papier absenken.
-4. `G92 Z0` senden – Papier ist jetzt Z = 0.
-5. Job starten, z. B.:
-
-   ```bash
-   uv run --locked pdf2gcode.py zeichnung.pdf --no-home --z-draw 0 --z-lift 4
-   ```
-
-   Der erste Befehl ist `G0 Z4`: Der Stift hebt sich, **bevor** er fährt.
-
-**Variante mit vollständigem Homing:** `HOME_CMD = "G28"` (alle Achsen). Dann
-fährt auch Z auf den Endstop, und `Z_DRAW` ist die Z-Position, bei der der Stift
-das Papier berührt (z. B. `1.0` mm, wenn die Spitze 1 mm unter der Düse liegt).
-Voraussetzung: Der Stifthalter ist so montiert, dass der Stift beim Homing nicht
-ins Bett gedrückt wird.
+**Variante mit vollständigem Homing:** `Z_PRE_HOME = 0` setzen und
+`HOME_CMD = "G28"` (alle Achsen). Dann fährt auch Z auf den Endstop, und
+`Z_DRAW` ist die Z-Position, bei der der Stift das Papier berührt (z. B. `1.0`
+mm, wenn die Spitze 1 mm unter der Düse liegt). Voraussetzung: Der Stifthalter
+ist so montiert, dass der Stift beim Homing nicht ins Bett gedrückt wird.
 
 `Z_DRAW` ggf. leicht negativ wählen (z. B. `-0.1`), wenn der Stift bei Z = 0
 aufliegt und der Halter etwas Andruck braucht; der Konverter erlaubt Werte bis

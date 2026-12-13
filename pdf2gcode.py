@@ -36,11 +36,15 @@ from dataclasses import dataclass, field
 # =============================================================================
 
 # --- Stift / Z-Achse ---------------------------------------------------------
-Z_DRAW = 0.00  # Stift auf dem Papier (Z beim Zeichnen)
+Z_DRAW = -0.10  # Stift auf dem Papier (Z beim Zeichnen)
 Z_LIFT = 1.00  # Stift angehoben (Z fuer alle Verfahrwege)
 Z_PARK = 50.00  # Stift am Job-Ende anheben (Freigabe zum Abnehmen)
 Z_FEED = 600  # Vorschub fuer Z-Bewegungen (mm/min) -> 10 mm/s
 PEN_DWELL_MS = 0  # optionales Warten nach Stift-Absenken/-Anheben (ms)
+# Bett direkt beim Start absenken, damit der Stift beim Homen nicht schleift.
+# Der Stift steht beim Start auf dem Papier; diese Position wird als Z=0
+# gesetzt, dann das Bett um Z_PRE_HOME mm abgesenkt. 0 = aus.
+Z_PRE_HOME = 5.0
 
 # --- Geschwindigkeiten -------------------------------------------------------
 F_DRAW = 1800  # Zeichengeschwindigkeit (mm/min)  -> 30 mm/s
@@ -49,14 +53,12 @@ F_TRAVEL = 5000  # Verfahrgeschwindigkeit (mm/min)  -> 83 mm/s
 # --- Maschine (Ender 5 Pro) --------------------------------------------------
 BED_X = 220.0  # nutzbarer Verfahrbereich X (mm)
 BED_Y = 220.0  # nutzbarer Verfahrbereich Y (mm)
-HOME_CMD = (
-    "G28 X Y\nG92 Z0"  # Homing-Befehl(e), pro Zeile ein Befehl (";" = Kommentar).
-)
-# "G28" = alle Achsen. "G28 X Y\nG92 Z0" homed nur X/Y und setzt die aktuelle
-# Stiftposition als Z=0. Dann muss der Stift beim Start dort stehen, wo Z_DRAW
-# gilt (bei Z_DRAW=0 also auf dem Papier). Achtung: G28 X Y laeuft noch mit
-# abgesenktem Stift -> Schleifspuren. Sicherer: X/Y vorher mit angehobenem
-# Stift homen, Stift aufs Papier, G92 Z0, dann den Job mit --no-home starten.
+HOME_CMD = "G28 X Y"  # Homing-Befehl(e), pro Zeile ein Befehl (";" = Kommentar).
+# "G28 X Y" homed nur X/Y; Z bleibt stehen. Mit Z_PRE_HOME > 0 setzt der Job
+# vorher die Startposition (Stift auf Papier) als Z=0 und senkt das Bett ab.
+# Deshalb darf HOME_CMD Z NICHT homen (kein blankes "G28", kein "G28 Z") und
+# kein eigenes "G92 Z..." enthalten. Wer Z homen will: Z_PRE_HOME = 0 setzen
+# und "G28" verwenden; dann gilt Z_DRAW relativ zum Z-Endstop.
 START_X = None  # Startpunkt vor dem ersten Pfad (None = erster Pfadpunkt)
 START_Y = None
 PARK = False  # Nach dem Zeichnen zu PARK_X/PARK_Y fahren?
@@ -1147,7 +1149,6 @@ def _vectorize_skeleton(
                     raw.append(walk(p, q))
                     break
 
-    out: list[Polyline] = [_dot_polyline(x, y) for x, y in (dot_centers or ())]
     for path in raw:
         raw_mm = [(x0 + (c + 0.5) * res, y0 + (r + 0.5) * res) for r, c in path]
         length = sum(math.dist(a, b) for a, b in zip(raw_mm, raw_mm[1:]))
@@ -1464,6 +1465,30 @@ def check_z() -> None:
         raise SystemExit("Fehler: Z_PARK darf nicht kleiner als Z_LIFT sein.")
     if Z_DRAW < -0.5:
         raise SystemExit("Fehler: Z_DRAW ist unplausibel (negativ).")
+    if Z_PRE_HOME > 0:
+        if Z_PRE_HOME <= Z_DRAW:
+            raise SystemExit(
+                "Fehler: Z_PRE_HOME muss groesser als Z_DRAW sein (Bett absenken)."
+            )
+        if _home_homes_z():
+            raise SystemExit(
+                "Fehler: Z_PRE_HOME setzt die Startposition als Z=0, aber HOME_CMD "
+                "homed Z oder enthaelt G92.\n"
+                '  Bitte HOME_CMD = "G28 X Y" verwenden oder Z_PRE_HOME = 0 setzen.'
+            )
+
+
+def _home_homes_z() -> bool:
+    """True, wenn HOME_CMD die Z-Achse bewegt oder die Z-Referenz setzt."""
+    for raw in HOME_CMD.splitlines():
+        line = raw.split(";")[0].strip().upper().replace(" ", "")
+        if line.startswith("G92"):
+            return True
+        if line.startswith("G28"):
+            axes = line[3:]
+            if not axes or "Z" in axes:
+                return True
+    return False
 
 
 def check_bounds(paths: list[Polyline]) -> tuple[float, float, float, float]:
@@ -1526,13 +1551,25 @@ def build_gcode(paths: list[Polyline], start: tuple[float, float], meta: dict) -
         f";  Params   : Z_DRAW={fmt(Z_DRAW)}  Z_LIFT={fmt(Z_LIFT)}"
         f"  F_DRAW={fmt(F_DRAW, 0)}  F_TRAVEL={fmt(F_TRAVEL, 0)}"
         f"  PEN={fmt(PEN_WIDTH)}mm  CENTERLINE={'on' if CENTERLINE else 'off'}"
+        + (f"  PRE_HOME={fmt(Z_PRE_HOME)}" if Z_PRE_HOME > 0 else "")
     )
     L.append(";  Notes    : pen is lifted before every travel move;")
+    if Z_PRE_HOME > 0:
+        L.append(
+            f";             bed lowered {fmt(Z_PRE_HOME)} mm before homing"
+            " (start with pen on paper);"
+        )
     L.append(";             Z=0 is the paper surface, Z_DRAW touches the paper.")
     L.append("; ============================================================")
     L.append("G21 ; units = millimeters")
     L.append("G90 ; absolute positioning")
     L.append("G94 ; feedrate = mm per minute")
+    if Z_PRE_HOME > 0:
+        L.append("G92 Z0 ; start height (pen on paper) = Z 0")
+        L.append(
+            f"G0 Z{fmt(Z_PRE_HOME)} F{fmt(Z_FEED, 0)}"
+            " ; lower bed, pen clear of paper before homing"
+        )
     for raw in HOME_CMD.splitlines():
         line = raw.split(";")[0].strip()
         if line:
@@ -1641,6 +1678,7 @@ def main(argv: list[str] | None = None) -> int:
     global Z_DRAW, Z_LIFT, Z_PARK, Z_FEED, F_DRAW, F_TRAVEL, SCALE, OFFSET_X, OFFSET_Y
     global CENTER_ON_BED, HATCH, SIMPLIFY, ORDER, ALLOW_OUT_OF_BOUNDS, MIRROR_X, ROTATE_DEG
     global HOME_CMD, PARK, HATCH_SPACING, DASHES, MOTORS_OFF, PEN_WIDTH, CENTERLINE
+    global Z_PRE_HOME
 
     ap = argparse.ArgumentParser(
         description="PDF/SVG -> G-Code fuer Stiftplotter (Marlin, Ender 5 Pro). "
@@ -1656,6 +1694,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--z-lift", type=float, help="Stift angehoben (mm)")
     ap.add_argument("--z-park", type=float, help="Stift am Ende angehoben (mm)")
     ap.add_argument("--z-feed", type=float, help="Z-Vorschub (mm/min)")
+    ap.add_argument(
+        "--pre-home",
+        type=float,
+        help="Bett vor dem Homen absenken (mm, 0 = aus)",
+    )
     ap.add_argument("--f-draw", type=float, help="Zeichenvorschub (mm/min)")
     ap.add_argument("--f-travel", type=float, help="Verfahrvorschub (mm/min)")
     ap.add_argument("--scale", type=float, help="Skalierung der Zeichnung")
@@ -1752,6 +1795,8 @@ def main(argv: list[str] | None = None) -> int:
         Z_PARK = args.z_park
     if args.z_feed is not None:
         Z_FEED = args.z_feed
+    if args.pre_home is not None:
+        Z_PRE_HOME = args.pre_home
     if args.no_home:
         HOME_CMD = ""
     if args.motors_off:
