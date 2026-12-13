@@ -68,7 +68,10 @@ MOTORS_OFF = False  # am Ende M84 (Motoren aus)? Standard: aus, Position halten
 
 # --- Seitenplatzierung -------------------------------------------------------
 SCALE = 1.0  # Skalierung der Zeichnung (1.0 = 1:1)
-CENTER_ON_BED = True  # Zeichnung mittig aufs Bett legen (empfohlen)
+CENTER_ON_BED = True  # X mittig aufs Bett; Y je nach TOP_ALIGN
+TOP_ALIGN = True  # Oberkante der Zeichnung an die hintere Bettkante legen
+# Der Stift sitzt vor der Duese. Oben ausgerichtet bleibt vorne Platz, damit
+# der Stift nicht neben dem Papier landet.
 OFFSET_X = 10.0  # linker Rand in mm (nur wenn CENTER_ON_BED = False)
 OFFSET_Y = 10.0  # vorderer Rand in mm (nur wenn CENTER_ON_BED = False)
 MIRROR_X = False  # horizontal spiegeln (fuer von hinten bedruckte Folien)
@@ -1418,6 +1421,18 @@ def transform_to_bed(
         )
         for pl in paths
     ]
+
+    # Oberkante der tatsaechlichen Zeichnung (Bounding-Box) an die hintere
+    # Bettkante legen. Das PDF-Seitenrechteck kann dabei oben ueberstehen;
+    # gezeichnet wird nur innerhalb der Bounding-Box.
+    if CENTER_ON_BED and TOP_ALIGN and result:
+        ys = [p[1] for pl in result for p in pl.pts]
+        shift = BED_Y - max(ys)
+        if abs(shift) > 1e-9:
+            for pl in result:
+                pl.pts = [(x, y + shift) for x, y in pl.pts]
+            oy += shift
+
     return result, ox, oy
 
 
@@ -1542,7 +1557,14 @@ def build_gcode(paths: list[Polyline], start: tuple[float, float], meta: dict) -
         f";  Page     : {meta['page_w']:.1f} x {meta['page_h']:.1f} mm"
         f"   scale {SCALE:g}   rotation {int(ROTATE_DEG) % 360} deg"
     )
-    L.append(f";  Placement: origin {meta['ox']:.2f} / {meta['oy']:.2f} mm")
+    L.append(
+        f";  Placement: origin {meta['ox']:.2f} / {meta['oy']:.2f} mm"
+        + (
+            "   top-aligned (drawing top = back edge)"
+            if CENTER_ON_BED and TOP_ALIGN
+            else ""
+        )
+    )
     L.append(
         f";  Paths    : {len(paths)}   draw {draw_len / 1000:.2f} m"
         f"   travel {travel_len / 1000:.2f} m   est. {est_min:.1f} min"
@@ -1676,7 +1698,8 @@ def write_preview(
 # -----------------------------------------------------------------------------
 def main(argv: list[str] | None = None) -> int:
     global Z_DRAW, Z_LIFT, Z_PARK, Z_FEED, F_DRAW, F_TRAVEL, SCALE, OFFSET_X, OFFSET_Y
-    global CENTER_ON_BED, HATCH, SIMPLIFY, ORDER, ALLOW_OUT_OF_BOUNDS, MIRROR_X, ROTATE_DEG
+    global CENTER_ON_BED, TOP_ALIGN, HATCH, SIMPLIFY, ORDER
+    global ALLOW_OUT_OF_BOUNDS, MIRROR_X, ROTATE_DEG
     global HOME_CMD, PARK, HATCH_SPACING, DASHES, MOTORS_OFF, PEN_WIDTH, CENTERLINE
     global Z_PRE_HOME
 
@@ -1715,6 +1738,19 @@ def main(argv: list[str] | None = None) -> int:
         "--no-center", dest="center", action="store_false", help="Offsets verwenden"
     )
     ap.set_defaults(center=None)
+    ap.add_argument(
+        "--top-align",
+        dest="top_align",
+        action="store_true",
+        help="Oberkante der Zeichnung an die hintere Bettkante legen",
+    )
+    ap.add_argument(
+        "--no-top-align",
+        dest="top_align",
+        action="store_false",
+        help="Zeichnung vertikal zentrieren",
+    )
+    ap.set_defaults(top_align=None)
     ap.add_argument(
         "--rotate", type=float, choices=[0, 90, 180, 270], help="Drehung (Grad)"
     )
@@ -1817,6 +1853,8 @@ def main(argv: list[str] | None = None) -> int:
         CENTER_ON_BED = False
     if args.center is not None:
         CENTER_ON_BED = args.center
+    if args.top_align is not None:
+        TOP_ALIGN = args.top_align
     if args.rotate is not None:
         ROTATE_DEG = args.rotate
     if args.mirror_x:

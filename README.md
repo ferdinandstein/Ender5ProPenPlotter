@@ -66,7 +66,8 @@ lassen sich zusätzlich über Kommandozeilen-Optionen überschreiben.
 | `CENTERLINE` | dünne Füllungen als Mittellinie plotten | an |
 | `BED_X`, `BED_Y` | Verfahrbereich (Ender 5 Pro) | `220` × `220` mm |
 | `HOME_CMD` | Homing-Befehl(e), eine Zeile pro Befehl | `G28 X Y` |
-| `SCALE`, `OFFSET_X/Y`, `CENTER_ON_BED` | Platzierung auf dem Bett | 1.0 / zentriert |
+| `CENTER_ON_BED`, `TOP_ALIGN` | X zentrieren, Oberkante hinten ausrichten | an / an |
+| `SCALE`, `OFFSET_X/Y` | Skalierung, Offsets (ohne Zentrierung) | 1.0 / 10 mm |
 | `ROTATE_DEG`, `MIRROR_X` | Drehen / Spiegeln | 0 / aus |
 | `CURVE_TOLERANCE` | max. Abweichung beim Abflachen von Kurven | `0.05` mm |
 | `SIMPLIFY` | Punkte-Reduktion (RDP), 0 = aus | `0.03` mm |
@@ -84,6 +85,7 @@ lassen sich zusätzlich über Kommandozeilen-Optionen überschreiben.
 --z-draw / --z-lift / --z-park / --z-feed / --pre-home
 --f-draw / --f-travel
 --scale / --offset-x / --offset-y / --center / --no-center
+--top-align / --no-top-align
 --rotate 0|90|180|270  --mirror-x
 --simplify MM          --order nearest|source --allow-out-of-bounds
 --pen-width MM         physische Stiftbreite (Centerline + Vorschau)
@@ -131,42 +133,48 @@ dann bereits die richtige Strichdicke.
 
 ## Platzierung und Ausrichtung auf dem Bett
 
-Standardmäßig (`CENTER_ON_BED = True`) wird die **PDF-Seite** auf dem 220 × 220 mm
-Bett zentriert – nicht die Tinten-Bounding-Box. Bei einer 200 × 200 mm Seite
-bleiben also rundum 10 mm Rand:
+Standardmäßig wird die Zeichnung **oben ausgerichtet**: Die Oberkante der
+gezeichneten Inhalte (Bounding-Box) liegt an der **hinteren Bettkante**
+(Y = `BED_Y` = 220 mm), horizontal wird die PDF-Seite zentriert. Das ist wichtig,
+weil der Stift **vor der Düse** sitzt: Würde die Zeichnung vorne ausgerichtet,
+läge der tiefste Punkt bei Y < 0 und der Stift schriebe neben dem Bett bzw. in
+der Luft. Oben ausgerichtet bleibt der Stift-Versatz vorne als Reserve.
 
 ```
-Bett 220 × 220            PDF-Seite 200 × 200
-┌────────────────────┐    ┌──────────────────┐
-│      10 mm         │    │                  │
-│   ┌────────────┐   │    │  ○ oben          │  ← PDF-Oberkante
-│   │            │   │    │                  │
-│ 10│  Zeichnung │10 │    │                  │
-│   │            │   │    │                  │
-│   └────────────┘   │    │  ○ unten         │  ← PDF-Unterkante
-│      10 mm         │    │                  │
-└────────────────────┘    └──────────────────┘
+Bett 220 × 220 (Draufsicht, hinten = oben)
+┌──────────────────────────────┐  ← hintere Kante: Oberkante der Zeichnung
+│  ┌────────────────────────┐  │
+│  │      Zeichnung         │  │
+│  └────────────────────────┘  │
+│                              │
+│         Reserve für          │
+│         Stift-Versatz        │
+└──────────────────────────────┘  ← vorne
 ```
 
-Die **Oberkante der PDF liegt hinten** auf dem Bett (also aus Sicht vor dem
-Drucker „oben“), die Unterkante vorn. Es wird weder gespiegelt noch um 90°
-gedreht (`MIRROR_X = False`, `ROTATE_DEG = 0`). Getestet mit einer Markierung an
-der PDF-Oberkante: Sie landet bei einer 200-mm-Seite bei Y ≈ 205 mm, die
-Unterkante bei Y ≈ 15 mm.
+Ausgerichtet wird die **Tinte**, nicht das PDF-Seitenrechteck: Eine PDF mit
+Rand oben darf oben über das Bett hinausragen, solange die Zeichnung selbst
+innerhalb liegt. Beispiel Demo (200 × 200 mm Seite, Tinte 178,2 mm hoch):
+Bounding-Box **Y 41,8…220,0 mm**.
 
-Damit die Zeichnung auf dem Papier mittig sitzt, das Papier ebenfalls mittig
-aufs Bett legen/kleben. Die Zentrierung bezieht sich auf die PDF-Seite: Hat die
-PDF ungleichmäßige Ränder, ist die Tinte entsprechend verschoben.
+X wird weiterhin über die PDF-Seitenbreite zentriert; bei ungleichmäßigen
+Rändern ist die Tinte in X entsprechend verschoben. Gespiegelt oder gedreht wird
+nichts (`MIRROR_X = False`, `ROTATE_DEG = 0`).
 
-Ohne Zentrierung:
+Vertikal zentrieren statt oben ausrichten:
+
+```bash
+uv run --locked pdf2gcode.py zeichnung.pdf --no-top-align
+```
+
+Ohne automatische Platzierung (explizite Offsets):
 
 ```bash
 uv run --locked pdf2gcode.py zeichnung.pdf --no-center --offset-x 10 --offset-y 10
 ```
 
 `OFFSET_X`/`OFFSET_Y` sind dann der Abstand der **linken unteren Seitenecke**
-vom Bett-Ursprung (vorn links). Die PDF-Oberkante liegt bei
-`OFFSET_Y + Seitenhöhe` (bei 200 mm Seite und Offset 10 also bei Y = 210 mm).
+vom Bett-Ursprung (vorn links); `TOP_ALIGN` ist dabei aus.
 
 ## Sicherheit: Start, Ende, Z-Höhen
 
@@ -180,7 +188,7 @@ G92 Z0             ; Startposition (Stift auf Papier) = Z 0
 G0 Z5 F600         ; Bett absenken (Z_PRE_HOME), Stift frei
 G28 X Y            ; Homing, ohne dass der Stift schleift
 G0 Z1 F600         ; Reisehöhe Z_LIFT
-G0 X30 Y15 F5000   ; mit angehobenem Stift zum Startpunkt
+G0 X30 Y200 F5000   ; mit angehobenem Stift zum Startpunkt
 G1 Z0 F600         ; Stift absenken
 G1 F1800
 G1 X… Y…           ; zeichnen
@@ -298,7 +306,7 @@ besser als positive.
 $ uv run --locked pdf2gcode.py demo/demo.pdf -o demo/demo.gcode --preview
 OK  demo.pdf -> demo.gcode
     Seite 200.0 x 200.0 mm | 109 Pfade (109 vor Dedupe) | Zeichenweg 3.28 m
-    Bounding-Box: X 18.0..202.0  Y 18.0..196.2 mm (Bett 220x220)
+    Bounding-Box: X 18.0..202.0  Y 41.8..220.0 mm (Bett 220x220)
     Vorschau: demo/demo.preview.svg
 ```
 
