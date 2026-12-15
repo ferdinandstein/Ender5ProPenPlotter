@@ -288,8 +288,9 @@ besser als positive.
 * `clip-path` wird ignoriert (Warnung) – Beschnitt wird also nicht berücksichtigt.
 * Gestrichelte Linien werden standardmäßig durchgezogen gezeichnet (`--dashes`
   schaltet echte Striche ein, was viele Stiftbewegungen bedeutet).
-* SVG-Eingabe: Text muss in Pfade konvertiert sein; CSS-Klassen (`class=`) werden
-  nicht ausgewertet. Für PDFs ist das irrelevant.
+* SVG-Eingabe: Text muss in Pfade konvertiert sein. Inline-Styles (`style=`,
+  z. B. von Inkscape) werden ausgewertet; CSS-Klassen (`class=`) und externe
+  Stylesheets nicht. Für PDFs ist das irrelevant.
 
 ## Kontrolle vor dem echten Plot
 
