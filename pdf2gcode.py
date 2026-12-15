@@ -1882,11 +1882,14 @@ def write_preview(
     start: tuple[float, float],
     out_path: str,
     color: tuple[int, int, int] | None = None,
+    *,
+    show_colors: bool = False,
+    travel: bool = True,
 ) -> None:
     def yy(y: float) -> float:
         return BED_Y - y
 
-    stroke = _rgb_hex(color) if color is not None else "#111111"
+    default_stroke = _rgb_hex(color) if color is not None else "#111111"
     parts = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         (
@@ -1900,14 +1903,21 @@ def write_preview(
         pts = pl.pts + (
             [pl.pts[0]] if pl.closed and math.dist(pl.pts[0], pl.pts[-1]) > 1e-9 else []
         )
-        parts.append(
-            f'<line x1="{pos[0]:.3f}" y1="{yy(pos[1]):.3f}" x2="{pts[0][0]:.3f}" '
-            f'y2="{yy(pts[0][1]):.3f}" stroke="#ee4444" stroke-width="0.12" '
-            f'stroke-dasharray="1,1"/>'
-        )
+        if travel:
+            parts.append(
+                f'<line x1="{pos[0]:.3f}" y1="{yy(pos[1]):.3f}" x2="{pts[0][0]:.3f}" '
+                f'y2="{yy(pts[0][1]):.3f}" stroke="#ee4444" stroke-width="0.12" '
+                f'stroke-dasharray="1,1"/>'
+            )
         d = " ".join(
             f"{'M' if i == 0 else 'L'}{x:.3f} {yy(y):.3f}"
             for i, (x, y) in enumerate(pts)
+        )
+        # Gesamtvorschau: jeder Pfad in seiner eigenen Farbe.
+        stroke = (
+            _rgb_hex(pl.color)
+            if show_colors and pl.color is not None
+            else default_stroke
         )
         parts.append(
             f'<path d="{d}" fill="none" stroke="{stroke}" '
@@ -2232,11 +2242,16 @@ def main(argv: list[str] | None = None) -> int:
                     break
 
         outputs: list[tuple[ColorSpec, str, int, float, str | None]] = []
+        combined_paths: list[Polyline] = []
+        combined_start: tuple[float, float] | None = None
         for spec, group in zip(color_specs, groups):
             if not group:
                 print(f"    ! Farbe {spec.label} ({_rgb_hex(spec.rgb)}): keine Pfade")
                 continue
             job_paths, start = _order_and_start(group)
+            if combined_start is None:
+                combined_start = start
+            combined_paths.extend(job_paths)
             job_path = _color_suffix_path(out_path, spec.label)
             meta = job_meta((spec.label, spec.rgb))
             if args.preview:
@@ -2270,6 +2285,23 @@ def main(argv: list[str] | None = None) -> int:
             )
             if prev:
                 print(f"             Vorschau: {prev}")
+
+        # Zusaetzlich eine Gesamtvorschau mit allen Farben (ohne Verfahrwege),
+        # damit man das fertige Bild vor dem Plot beurteilen kann.
+        if args.preview and len(outputs) > 1 and combined_start is not None:
+            combined_prev = (
+                args.preview
+                if isinstance(args.preview, str)
+                else os.path.splitext(out_path)[0] + ".preview.svg"
+            )
+            write_preview(
+                combined_paths,
+                combined_start,
+                combined_prev,
+                show_colors=True,
+                travel=False,
+            )
+            print(f"    Vorschau (alle Farben): {combined_prev}")
     else:
         paths, start = _order_and_start(paths)
         meta = job_meta()

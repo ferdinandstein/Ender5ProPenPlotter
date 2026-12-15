@@ -151,8 +151,12 @@ uv run --locked pdf2gcode.py zeichnung.pdf \
 ```
 
 Das erzeugt `plot_black.gcode`, `plot_red.gcode` und `plot_00a0ff.gcode`
-(jeweils mit eigener Vorschau). Optional lässt sich der Dateiname mit
-`LABEL=FARBE` selbst festlegen:
+(jeweils mit eigener Vorschau). Zusätzlich schreibt `--preview` eine
+**Gesamtvorschau** `plot.preview.svg`: alle gewählten Farben übereinander, ohne
+Verfahrwege – so sieht man vor dem Plot, wie das fertige Bild wirkt. Bei eigener
+Vorschaudatei (`--preview datei.svg`) ist das die Gesamtvorschau, die
+Layer-Vorschauen heißen dann `datei_<label>.svg`. Optional lässt sich der
+G-Code-Dateiname mit `LABEL=FARBE` selbst festlegen:
 
 ```bash
 uv run --locked pdf2gcode.py zeichnung.pdf \
@@ -355,7 +359,8 @@ besser als positive.
 
 1. **Vorschau** erzeugen: `--preview` schreibt ein SVG mit Zeichenwegen (in der
    jeweiligen Farbe, einfarbig schwarz) und Verfahrwegen (rot gestrichelt). Das
-   SVG lässt sich im Browser öffnen.
+   SVG lässt sich im Browser öffnen. Bei mehreren Farben kommt zusätzlich eine
+   Gesamtvorschau ohne Verfahrwege dazu (siehe „Mehrfarbige PDFs“).
 2. **Trockenlauf**: `--z-draw 3 --z-lift 6` – der Stift bleibt deutlich über dem
    Papier, alle Wege werden trotzdem abgefahren.
 3. Erst danach mit echtem `Z_DRAW` plotten. Papier mit Klebeband fixieren und
