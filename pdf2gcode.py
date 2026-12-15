@@ -3,7 +3,7 @@
 """
 pdf2gcode.py — PDF/SVG -> G-Code fuer Stiftplotter (Marlin, Ender 5 Pro)
 
-Eingabe : computergenerierte Schwarz-Weiss-PDF (typ. 200 x 200 mm, ohne Graustufen)
+Eingabe : computergenerierte Vektor-PDF (typ. 200 x 200 mm, optional mehrfarbig)
           optional auch SVG (Pfade; Text muss in Pfade konvertiert sein)
 Ausgabe : G-Code (G21 = mm, G90 = absolut), Stift wird pro Pfad genau einmal gezeichnet
 
@@ -17,6 +17,7 @@ Beispiele:
     uv run --locked pdf2gcode.py zeichnung.pdf -o plot.gcode --preview
     uv run --locked pdf2gcode.py zeichnung.pdf --z-draw 0.2 --z-lift 2.5 --f-draw 1500
     uv run --locked pdf2gcode.py zeichnung.svg --hatch 0.8  # Flaechen schraffieren
+    uv run --locked pdf2gcode.py farbig.pdf --color black --color red -o plot.gcode
 """
 
 from __future__ import annotations
@@ -98,9 +99,13 @@ HATCH = False  # gefuellte Flaechen schraffieren (statt nur Umriss)
 HATCH_SPACING = 0.8  # Schraffurabstand (mm)
 HATCH_ANGLE = 45.0  # Schraffurwinkel (Grad)
 
+# --- Mehrfarben-Druck --------------------------------------------------------
+COLORS: list[str] = []  # z. B. ["black", "#e4002b"]; leer = eine G-Code-Datei
+
 # --- Sicherheit --------------------------------------------------------------
 ALLOW_OUT_OF_BOUNDS = False  # True = Koordinaten ausserhalb des Betts zulassen
 WHITE_THRESHOLD = 0.75  # Farben heller als das gelten als "Weiss" -> ignorieren
+COLOR_TOLERANCE = 24  # max. RGB-Abweichung pro Kanal fuer Farberkennung
 
 # =============================================================================
 
@@ -115,6 +120,7 @@ class Polyline:
     pts: list[tuple[float, float]]
     closed: bool = False
     dash: tuple[float, ...] | None = None  # Strichmuster (mm), None = durchgezogen
+    color: tuple[int, int, int] | None = None  # RGB, nur fuer Mehrfarben-Modus
 
     @property
     def length(self) -> float:
@@ -129,6 +135,13 @@ class PageInfo:
     width_mm: float = 200.0
     height_mm: float = 200.0
     warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ColorSpec:
+    label: str
+    rgb: tuple[int, int, int]
+    raw: str
 
 
 # -----------------------------------------------------------------------------
@@ -535,6 +548,70 @@ def _parse_dash(spec: str | None, scale: float) -> tuple[float, ...] | None:
     return vals
 
 
+_NAMED_COLORS = {
+    "black": (0, 0, 0),
+    "white": (255, 255, 255),
+    "red": (255, 0, 0),
+    "lime": (0, 255, 0),
+    "green": (0, 128, 0),
+    "blue": (0, 0, 255),
+    "yellow": (255, 255, 0),
+    "cyan": (0, 255, 255),
+    "aqua": (0, 255, 255),
+    "magenta": (255, 0, 255),
+    "fuchsia": (255, 0, 255),
+    "gray": (128, 128, 128),
+    "grey": (128, 128, 128),
+    "silver": (192, 192, 192),
+    "maroon": (128, 0, 0),
+    "olive": (128, 128, 0),
+    "navy": (0, 0, 128),
+    "teal": (0, 128, 128),
+    "purple": (128, 0, 128),
+    "orange": (255, 165, 0),
+    "brown": (165, 42, 42),
+    "pink": (255, 192, 203),
+}
+
+
+def _parse_color(spec: str | None) -> tuple[int, int, int] | None:
+    """SVG/PDF-Farbe -> RGB (0..255); None = keine bzw. unbekannte Farbe."""
+    if not spec:
+        return None
+    s = spec.strip().lower()
+    if s in ("none", "transparent", "currentcolor") or s.startswith("url("):
+        return None
+    if s in _NAMED_COLORS:
+        return _NAMED_COLORS[s]
+    if s.startswith("#"):
+        h = s[1:]
+        if len(h) in (3, 4):
+            h = "".join(c * 2 for c in h[:3])
+        elif len(h) in (6, 8):
+            h = h[:6]
+        else:
+            return None
+        try:
+            return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+        except ValueError:
+            return None
+    if s.startswith("rgb"):
+        vals = re.findall(r"[-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?%?", s)
+        if len(vals) < 3:
+            return None
+        out: list[int] = []
+        for v in vals[:3]:
+            try:
+                f = float(v.rstrip("%"))
+            except ValueError:
+                return None
+            if v.endswith("%"):
+                f *= 2.55
+            out.append(max(0, min(255, int(round(f)))))
+        return (out[0], out[1], out[2])
+    return None
+
+
 def _color_darkness(spec: str | None) -> float | None:
     """0 = schwarz, 1 = weiss, None = keine Farbe ('none'/ungueltig)."""
     if not spec:
@@ -542,42 +619,97 @@ def _color_darkness(spec: str | None) -> float | None:
     s = spec.strip().lower()
     if s in ("none", "transparent", "currentcolor"):
         return None
-    if s.startswith("url("):
+    rgb = _parse_color(s)
+    if rgb is None:
+        # Unbekannte/URL-Farben wie bisher als dunkel behandeln.
         return 0.0
-    named = {
-        "black": "#000000",
-        "white": "#ffffff",
-        "red": "#ff0000",
-        "blue": "#0000ff",
-        "green": "#008000",
-        "gray": "#808080",
-        "grey": "#808080",
-        "yellow": "#ffff00",
-    }
-    s = named.get(s, s)
-    if s.startswith("#"):
-        h = s[1:]
-        if len(h) == 3:
-            h = "".join(c * 2 for c in h)
-        if len(h) < 6:
-            return 0.0
-        try:
-            r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
-        except ValueError:
-            return 0.0
-    elif s.startswith("rgb"):
-        nums = [float(v) for v in re.findall(r"[\d.]+%?", s)]
-        if len(nums) < 3:
-            return 0.0
-        r, g, b = (v * 2.55 if s.count("%") else v for v in nums[:3])
-    else:
-        return 0.0
+    r, g, b = rgb
     return (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
 
 
+def _is_white(rgb: tuple[int, int, int]) -> bool:
+    return min(rgb) >= 250
+
+
+def _rgb_hex(rgb: tuple[int, int, int]) -> str:
+    return f"#{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
+
+
+def _parse_color_specs(values: list[str]) -> list[ColorSpec]:
+    """CLI-Farben ([LABEL=]COLOR) in ColorSpec-Liste umwandeln."""
+    specs: list[ColorSpec] = []
+    used: set[str] = set()
+    for raw in values:
+        token = raw.strip()
+        if not token:
+            continue
+        label: str | None = None
+        spec = token
+        if "=" in token:
+            label, spec = (part.strip() for part in token.split("=", 1))
+        rgb = _parse_color(spec)
+        if rgb is None:
+            raise SystemExit(
+                f"Fehler: Farbe nicht erkannt: {spec!r}. "
+                "Beispiele: --color red  --color '#00a0ff'  --color rot=#e4002b"
+            )
+        if label is None:
+            s = spec.strip().lower()
+            if s in _NAMED_COLORS:
+                label = s
+            elif s.startswith("#"):
+                label = s[1:]
+            else:
+                label = f"{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
+        label = re.sub(r"[^A-Za-z0-9._-]+", "_", label).strip("._-").lower()
+        label = label or "color"
+        base = label
+        n = 2
+        while label in used:
+            label = f"{base}_{n}"
+            n += 1
+        used.add(label)
+        specs.append(ColorSpec(label, rgb, spec))
+    return specs
+
+
+def _nearest_color_index(
+    rgb: tuple[int, int, int], specs: list[ColorSpec]
+) -> int | None:
+    best: int | None = None
+    best_d = 10**9
+    for i, spec in enumerate(specs):
+        d = max(abs(a - b) for a, b in zip(rgb, spec.rgb))
+        if d < best_d:
+            best, best_d = i, d
+    return best if best_d <= COLOR_TOLERANCE else None
+
+
+def _split_paths_by_color(
+    paths: list[Polyline], specs: list[ColorSpec]
+) -> tuple[list[list[Polyline]], dict[tuple[int, int, int] | None, int]]:
+    """Pfade der naechsten Wunschfarbe zuordnen; nicht passende sammeln."""
+    groups: list[list[Polyline]] = [[] for _ in specs]
+    unmatched: dict[tuple[int, int, int] | None, int] = {}
+    for pl in paths:
+        idx = None if pl.color is None else _nearest_color_index(pl.color, specs)
+        if idx is None:
+            unmatched[pl.color] = unmatched.get(pl.color, 0) + 1
+            continue
+        pl.color = specs[idx].rgb
+        groups[idx].append(pl)
+    return groups, unmatched
+
+
+def _color_suffix_path(path: str, label: str) -> str:
+    root, ext = os.path.splitext(path)
+    return f"{root}_{label}{ext}"
+
+
 class SvgReader:
-    def __init__(self, toc_mm: float = 0.05):
+    def __init__(self, toc_mm: float = 0.05, multi_color: bool = False):
         self.tol = toc_mm
+        self.multi_color = multi_color
         self.page_w = 200.0
         self.page_h = 200.0
         self.paths: list[Polyline] = []
@@ -640,6 +772,14 @@ class SvgReader:
             v = _local_attr(el, k)
             if v is not None:
                 st[k] = v
+        # Inline-Styles (z. B. von Inkscape: style="fill:none;stroke:#000")
+        # haben in SVG Vorrang vor den Praesentationsattributen.
+        inline = el.attrib.get("style")
+        if inline:
+            for decl in inline.split(";"):
+                k, sep, v = decl.partition(":")
+                if sep and k.strip() and v.strip():
+                    st[k.strip()] = v.strip()
         if st.get("display") == "none" or st.get("visibility") in (
             "hidden",
             "collapse",
@@ -711,16 +851,32 @@ class SvgReader:
                 return default
 
         # SVG-Standardwerte: fill = schwarz, stroke = keine
-        fill_d = _color_darkness(st.get("fill", "#000000"))
-        stroke_d = _color_darkness(st.get("stroke", "none"))
+        fill_spec = st.get("fill", "#000000")
+        stroke_spec = st.get("stroke", "none")
+        fill_rgb = _parse_color(fill_spec)
+        stroke_rgb = _parse_color(stroke_spec)
         fill_o = _num("fill-opacity") * _num("opacity")
         stroke_o = _num("stroke-opacity") * _num("opacity")
 
-        dark_fill = fill_d is not None and fill_d <= WHITE_THRESHOLD and fill_o > 0.02
-        dark_stroke = (
-            stroke_d is not None and stroke_d <= WHITE_THRESHOLD and stroke_o > 0.02
-        )
-        if not dark_fill and not dark_stroke:
+        if self.multi_color:
+            # Im Mehrfarben-Modus zaehlt die Farbe, nicht die Helligkeit.
+            # Weiss bleibt Papier und wird nicht gezeichnet.
+            active_fill = (
+                fill_rgb is not None and not _is_white(fill_rgb) and fill_o > 0.02
+            )
+            active_stroke = (
+                stroke_rgb is not None and not _is_white(stroke_rgb) and stroke_o > 0.02
+            )
+        else:
+            fill_d = _color_darkness(fill_spec)
+            stroke_d = _color_darkness(stroke_spec)
+            active_fill = (
+                fill_d is not None and fill_d <= WHITE_THRESHOLD and fill_o > 0.02
+            )
+            active_stroke = (
+                stroke_d is not None and stroke_d <= WHITE_THRESHOLD and stroke_o > 0.02
+            )
+        if not active_fill and not active_stroke:
             return
 
         tol_user = self.tol / max(mat_scale(ctm), 1e-9)
@@ -731,9 +887,10 @@ class SvgReader:
             return
 
         # Fuellung -> Umriss (und optional Schraffur), Strich -> Linie.
-        # Jedes Element wird nur EINMAL ausgegeben (kein Doppelzeichnen bei B+W).
+        # Bei gleicher Farbe wird nicht doppelt gezeichnet; bei verschiedenen
+        # Farben entstehen getrennte Pfade fuer die einzelnen Farbebenen.
         dash = None
-        if dark_stroke and DASHES:
+        if active_stroke and DASHES:
             dash = _parse_dash(st.get("stroke-dasharray"), mat_scale(ctm))
 
         # Eine Fuellung liegt nur vor, wenn sie im SVG ausdruecklich gesetzt ist
@@ -746,10 +903,10 @@ class SvgReader:
         # Duenne Fuellung (typisch: Handschrift-Buchstabe) -> EINE Mittellinie
         # statt Umriss innen und aussen. Nur wenn der Stift die Strichbreite
         # abdeckt; breite Fuellungen bleiben Umriss (oder werden schraffiert).
-        fill_possible = dark_fill and (
+        fill_possible = active_fill and (
             area_shape or fill_declared or any(closed for _, closed in subs)
         )
-        if CENTERLINE and fill_possible and not dark_stroke:
+        if CENTERLINE and fill_possible and not active_stroke:
             all_polys = [
                 [mat_apply(ctm, p) for p in pts] for pts, _ in subs if len(pts) >= 3
             ]
@@ -758,27 +915,50 @@ class SvgReader:
                 even_odd = st.get("fill-rule", "").strip().lower() == "evenodd"
                 skel = centerline_paths(all_polys, even_odd)
                 if skel:
+                    for pl in skel:
+                        pl.color = fill_rgb
                     self.paths.extend(skel)
                     return
 
         for pts, closed in subs:
             if len(pts) < 2:
                 continue
-            fill_here = dark_fill and (area_shape or fill_declared or closed)
+            fill_here = active_fill and (area_shape or fill_declared or closed)
             mm = [mat_apply(ctm, p) for p in pts]
             is_closed = closed or fill_here
             if is_closed and math.dist(mm[0], mm[-1]) > 1e-9:
                 mm.append(mm[0])
-            self.paths.append(
-                Polyline(mm, closed=is_closed, dash=None if fill_here else dash)
-            )
-            if fill_here and HATCH and len(mm) >= 4:
-                fill_polys.append(mm[:-1])
+            if fill_here:
+                self.paths.append(
+                    Polyline(mm, closed=is_closed, dash=None, color=fill_rgb)
+                )
+                if HATCH and len(mm) >= 4:
+                    fill_polys.append(mm[:-1])
+            elif active_stroke:
+                # Reine Strichkontur (z. B. Kreis mit fill="none").
+                self.paths.append(
+                    Polyline(mm, closed=is_closed, dash=dash, color=stroke_rgb)
+                )
+            else:
+                # Offener Teilpfad einer gefuellten Form (typisch: aeussere
+                # Font-Kontur). Wie bisher als Linie zeichnen; die Fuellung
+                # selbst wird nicht implizit geschlossen.
+                self.paths.append(
+                    Polyline(mm, closed=is_closed, dash=dash, color=fill_rgb)
+                )
+            # Strich nur, wenn er nicht schon von einer gleichfarbigen
+            # Fuellung abgedeckt wird.
+            if fill_here and active_stroke and stroke_rgb != fill_rgb:
+                self.paths.append(
+                    Polyline(mm, closed=is_closed, dash=dash, color=stroke_rgb)
+                )
 
         if fill_polys:
-            self.paths.extend(
-                hatch_polygons(fill_polys, HATCH_SPACING, HATCH_ANGLE, self.tol)
-            )
+            for pl in hatch_polygons(
+                fill_polys, HATCH_SPACING, HATCH_ANGLE, self.tol
+            ):
+                pl.color = fill_rgb
+                self.paths.append(pl)
 
     def _geometry(self, el, tag: str, tol: float):
         if tag == "path":
@@ -1283,7 +1463,7 @@ def clean_paths(paths: list[Polyline]) -> list[Polyline]:
                 pruned.append(pts[-1])
         if len(pruned) < 2 or Polyline(pruned).length < MIN_SEGMENT:
             continue
-        out.append(Polyline(pruned, closed=closed, dash=pl.dash))
+        out.append(Polyline(pruned, closed=closed, dash=pl.dash, color=pl.color))
     return out
 
 
@@ -1321,7 +1501,7 @@ def expand_dashes(paths: list[Polyline]) -> list[Polyline]:
                     # Musterwechsel exactly hier
                     if on:
                         if len(cur) >= 2:
-                            out.append(Polyline(cur))
+                            out.append(Polyline(cur, color=pl.color))
                         cur = []
                     else:
                         cur = [p]
@@ -1329,11 +1509,13 @@ def expand_dashes(paths: list[Polyline]) -> list[Polyline]:
                     pi = (pi + 1) % len(pattern)
                     remaining = max(pattern[pi], 1e-6)
         if on and len(cur) >= 2:
-            out.append(Polyline(cur))
+            out.append(Polyline(cur, color=pl.color))
     return out
 
 
-def dedupe_paths(paths: list[Polyline], q: float = 0.05) -> list[Polyline]:
+def dedupe_paths(
+    paths: list[Polyline], q: float = 0.05, by_color: bool = False
+) -> list[Polyline]:
     seen: set[tuple] = set()
     out: list[Polyline] = []
     for pl in paths:
@@ -1352,6 +1534,7 @@ def dedupe_paths(paths: list[Polyline], q: float = 0.05) -> list[Polyline]:
             round(max(xs) / q),
             round(min(ys) / q),
             round(max(ys) / q),
+            pl.color if by_color else None,
         )
         if key in seen:
             continue
@@ -1376,10 +1559,46 @@ def order_paths(paths: list[Polyline], start: tuple[float, float]) -> list[Polyl
                 best_i, best_rev, best_d = i, True, d1
         pl = remaining.pop(best_i)
         if best_rev:
-            pl = Polyline(list(reversed(pl.pts)), closed=pl.closed, dash=pl.dash)
+            pl = Polyline(
+                list(reversed(pl.pts)),
+                closed=pl.closed,
+                dash=pl.dash,
+                color=pl.color,
+            )
         ordered.append(pl)
         pos = pl.pts[-1]
     return ordered
+
+
+def _order_and_start(
+    paths: list[Polyline],
+) -> tuple[list[Polyline], tuple[float, float]]:
+    """Pfade sortieren und Startpunkt bestimmen (gemeinsam fuer alle Farben)."""
+    if ORDER == "nearest":
+        seed = (
+            (
+                START_X
+                if START_X is not None
+                else min(p[0] for pl in paths for p in pl.pts)
+            ),
+            (
+                START_Y
+                if START_Y is not None
+                else min(p[1] for pl in paths for p in pl.pts)
+            ),
+        )
+        paths = order_paths(paths, seed)
+        # Startpunkt = Anfang des ersten Pfads, damit keine Leerfahrt entsteht
+        start = (
+            START_X if START_X is not None else paths[0].pts[0][0],
+            START_Y if START_Y is not None else paths[0].pts[0][1],
+        )
+    else:
+        start = (
+            START_X if START_X is not None else paths[0].pts[0][0],
+            START_Y if START_Y is not None else paths[0].pts[0][1],
+        )
+    return paths, start
 
 
 def transform_to_bed(
@@ -1418,6 +1637,7 @@ def transform_to_bed(
             [conv(p) for p in pl.pts],
             pl.closed,
             dash=tuple(d * SCALE for d in pl.dash) if pl.dash else None,
+            color=pl.color,
         )
         for pl in paths
     ]
@@ -1565,6 +1785,9 @@ def build_gcode(paths: list[Polyline], start: tuple[float, float], meta: dict) -
             else ""
         )
     )
+    if meta.get("color") is not None:
+        label, rgb = meta["color"]
+        L.append(f";  Color    : {label}  {_rgb_hex(rgb)}")
     L.append(
         f";  Paths    : {len(paths)}   draw {draw_len / 1000:.2f} m"
         f"   travel {travel_len / 1000:.2f} m   est. {est_min:.1f} min"
@@ -1655,11 +1878,15 @@ def build_gcode(paths: list[Polyline], start: tuple[float, float], meta: dict) -
 #  Vorschau (SVG der Werkzeugwege)
 # -----------------------------------------------------------------------------
 def write_preview(
-    paths: list[Polyline], start: tuple[float, float], out_path: str
+    paths: list[Polyline],
+    start: tuple[float, float],
+    out_path: str,
+    color: tuple[int, int, int] | None = None,
 ) -> None:
     def yy(y: float) -> float:
         return BED_Y - y
 
+    stroke = _rgb_hex(color) if color is not None else "#111111"
     parts = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         (
@@ -1683,7 +1910,7 @@ def write_preview(
             for i, (x, y) in enumerate(pts)
         )
         parts.append(
-            f'<path d="{d}" fill="none" stroke="#111111" '
+            f'<path d="{d}" fill="none" stroke="{stroke}" '
             f'stroke-width="{PEN_WIDTH:.3f}" '
             f'stroke-linecap="round" stroke-linejoin="round"/>'
         )
@@ -1797,6 +2024,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.set_defaults(centerline=None)
     ap.add_argument(
+        "--color",
+        "--colour",
+        dest="colors",
+        action="append",
+        default=[],
+        metavar="[LABEL=]COLOR",
+        help=(
+            "Farbe fuer eine eigene G-Code-Datei (mehrfach angeben). "
+            "Beispiel: --color red --color '#00a0ff' oder --color rot=#e4002b"
+        ),
+    )
+    ap.add_argument(
         "--order", choices=["nearest", "source"], help="Reihenfolge der Pfade"
     )
     ap.add_argument(
@@ -1897,85 +2136,165 @@ def main(argv: list[str] | None = None) -> int:
     else:
         raise SystemExit("Fehler: nur .pdf und .svg werden unterstuetzt.")
 
-    reader = SvgReader(toc_mm=CURVE_TOLERANCE)
+    color_specs = _parse_color_specs(args.colors or COLORS)
+    reader = SvgReader(toc_mm=CURVE_TOLERANCE, multi_color=bool(color_specs))
     reader.read(svg_text)
     page = PageInfo(reader.page_w, reader.page_h, list(reader.warnings))
 
     paths = clean_paths(reader.paths)
     n_raw = len(paths)
     if DEDUPE:
-        paths = dedupe_paths(paths)
+        paths = dedupe_paths(paths, by_color=bool(color_specs))
     if not paths:
+        # Warnungen auch im Fehlerfall zeigen: sonst bleibt z. B. bei einer
+        # PDF, die nur ein Rasterbild enthaelt, unklar, warum nichts kommt.
+        for w in page.warnings:
+            print(f"    ! {w}")
         raise SystemExit(
             "Fehler: keine zeichenbaren Pfade gefunden "
             "(nur Rasterbilder/Text ohne Pfade?)."
         )
+
+    unmatched: dict[tuple[int, int, int] | None, int] = {}
+    selected_rgb: set[tuple[int, int, int]] = set()
+    if color_specs:
+        groups, unmatched = _split_paths_by_color(paths, color_specs)
+        selected_rgb = {spec.rgb for spec in color_specs}
+        if not any(groups):
+            found = ", ".join(
+                f"{_rgb_hex(rgb) if rgb else 'ohne Farbe'} ({count})"
+                for rgb, count in sorted(
+                    unmatched.items(), key=lambda item: -item[1]
+                )[:8]
+            )
+            raise SystemExit(
+                "Fehler: keine Pfade fuer die gewaehlten Farben gefunden.\n"
+                f"  Gefunden: {found or 'keine'}.\n"
+                "  Tipp: Farben z. B. mit --color '#ff0000' angeben."
+            )
+
+    # Platzierung immer aus allen Pfaden der Seite berechnen. Dadurch liegen
+    # auch getrennt erzeugte Farb-Layer exakt uebereinander.
     paths, ox, oy = transform_to_bed(paths, page)
     if DASHES:
         paths = expand_dashes(paths)
-
-    if ORDER == "nearest":
-        seed = (
-            (
-                START_X
-                if START_X is not None
-                else min(p[0] for pl in paths for p in pl.pts)
-            ),
-            (
-                START_Y
-                if START_Y is not None
-                else min(p[1] for pl in paths for p in pl.pts)
-            ),
-        )
-        paths = order_paths(paths, seed)
-        # Startpunkt = Anfang des ersten Pfads, damit keine Leerfahrt entsteht
-        start = (
-            START_X if START_X is not None else paths[0].pts[0][0],
-            START_Y if START_Y is not None else paths[0].pts[0][1],
-        )
-    else:
-        start = (
-            START_X if START_X is not None else paths[0].pts[0][0],
-            START_Y if START_Y is not None else paths[0].pts[0][1],
-        )
-
+    if color_specs:
+        paths = [pl for pl in paths if pl.color in selected_rgb]
     bb = check_bounds(paths)
 
-    meta = dict(
-        source=os.path.basename(src),
-        page=page_label,
-        page_w=page.width_mm,
-        page_h=page.height_mm,
-        ox=ox,
-        oy=oy,
-    )
-    gcode = build_gcode(paths, start, meta)
-
-    with open(out_path, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(gcode)
-
-    if args.preview:
-        prev = (
-            args.preview
-            if isinstance(args.preview, str)
-            else os.path.splitext(out_path)[0] + ".preview.svg"
+    if unmatched:
+        print(
+            f"    ! {sum(unmatched.values())} Pfade mit nicht gewaehlten Farben "
+            "ignoriert: "
+            + ", ".join(
+                f"{_rgb_hex(rgb) if rgb else 'ohne Farbe'} ({count})"
+                for rgb, count in sorted(
+                    unmatched.items(), key=lambda item: -item[1]
+                )[:6]
+            )
         )
-        write_preview(paths, start, prev)
-    else:
-        prev = None
 
-    draw_len = sum(pl.length for pl in paths)
-    print(f"OK  {os.path.basename(src)} -> {os.path.basename(out_path)}")
-    print(
-        f"    Seite {page.width_mm:.1f} x {page.height_mm:.1f} mm | "
-        f"{len(paths)} Pfade ({n_raw} vor Dedupe) | Zeichenweg {draw_len / 1000:.2f} m"
-    )
-    print(
-        f"    Bounding-Box: X {bb[0]:.1f}..{bb[2]:.1f}  Y {bb[1]:.1f}..{bb[3]:.1f} mm "
-        f"(Bett {BED_X:.0f}x{BED_Y:.0f})"
-    )
-    if prev:
-        print(f"    Vorschau: {prev}")
+    def job_meta(
+        color: tuple[str, tuple[int, int, int]] | None = None,
+    ) -> dict:
+        return dict(
+            source=os.path.basename(src),
+            page=page_label,
+            page_w=page.width_mm,
+            page_h=page.height_mm,
+            ox=ox,
+            oy=oy,
+            color=color,
+        )
+
+    def write_job(
+        job_paths: list[Polyline],
+        job_start: tuple[float, float],
+        meta: dict,
+        path: str,
+        preview_path: str | None,
+        preview_color: tuple[int, int, int] | None = None,
+    ) -> None:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(build_gcode(job_paths, job_start, meta))
+        if preview_path:
+            write_preview(job_paths, job_start, preview_path, preview_color)
+
+    if color_specs:
+        # Nach dem Transformieren sind alle Farben noch gesetzt. Die Layer
+        # teilen sich dieselbe Platzierung (Top-Align), damit sie exakt
+        # uebereinander liegen.
+        groups = [[] for _ in color_specs]
+        for pl in paths:
+            for i, spec in enumerate(color_specs):
+                if pl.color == spec.rgb:
+                    groups[i].append(pl)
+                    break
+
+        outputs: list[tuple[ColorSpec, str, int, float, str | None]] = []
+        for spec, group in zip(color_specs, groups):
+            if not group:
+                print(f"    ! Farbe {spec.label} ({_rgb_hex(spec.rgb)}): keine Pfade")
+                continue
+            job_paths, start = _order_and_start(group)
+            job_path = _color_suffix_path(out_path, spec.label)
+            meta = job_meta((spec.label, spec.rgb))
+            if args.preview:
+                prev = (
+                    _color_suffix_path(args.preview, spec.label)
+                    if isinstance(args.preview, str)
+                    else os.path.splitext(job_path)[0] + ".preview.svg"
+                )
+            else:
+                prev = None
+            write_job(job_paths, start, meta, job_path, prev, spec.rgb)
+            draw_len = sum(pl.length for pl in job_paths)
+            outputs.append((spec, job_path, len(job_paths), draw_len, prev))
+
+        if not outputs:
+            raise SystemExit("Fehler: keine Pfade fuer die gewaehlten Farben gefunden.")
+        print(f"OK  {os.path.basename(src)} -> {len(outputs)} G-Code-Dateien")
+        print(
+            f"    Seite {page.width_mm:.1f} x {page.height_mm:.1f} mm | "
+            f"{len(paths)} Pfade ({n_raw} vor Dedupe)"
+        )
+        print(
+            f"    Bounding-Box: X {bb[0]:.1f}..{bb[2]:.1f}  "
+            f"Y {bb[1]:.1f}..{bb[3]:.1f} mm (Bett {BED_X:.0f}x{BED_Y:.0f})"
+        )
+        for spec, job_path, n_paths, draw_len, prev in outputs:
+            print(
+                f"    {spec.label:<8} {_rgb_hex(spec.rgb)}  "
+                f"{os.path.basename(job_path)}  "
+                f"({n_paths} Pfade, {draw_len / 1000:.2f} m)"
+            )
+            if prev:
+                print(f"             Vorschau: {prev}")
+    else:
+        paths, start = _order_and_start(paths)
+        meta = job_meta()
+        if args.preview:
+            prev = (
+                args.preview
+                if isinstance(args.preview, str)
+                else os.path.splitext(out_path)[0] + ".preview.svg"
+            )
+        else:
+            prev = None
+        write_job(paths, start, meta, out_path, prev)
+        draw_len = sum(pl.length for pl in paths)
+        print(f"OK  {os.path.basename(src)} -> {os.path.basename(out_path)}")
+        print(
+            f"    Seite {page.width_mm:.1f} x {page.height_mm:.1f} mm | "
+            f"{len(paths)} Pfade ({n_raw} vor Dedupe) | "
+            f"Zeichenweg {draw_len / 1000:.2f} m"
+        )
+        print(
+            f"    Bounding-Box: X {bb[0]:.1f}..{bb[2]:.1f}  "
+            f"Y {bb[1]:.1f}..{bb[3]:.1f} mm (Bett {BED_X:.0f}x{BED_Y:.0f})"
+        )
+        if prev:
+            print(f"    Vorschau: {prev}")
     for w in page.warnings:
         print(f"    ! {w}")
     if args.verbose:

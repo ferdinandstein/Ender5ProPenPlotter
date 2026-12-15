@@ -1,8 +1,10 @@
 # PDF → G-Code für den Stiftplotter (Ender 5 Pro / Marlin)
 
-`pdf2gcode.py` wandelt eine computergenerierte Schwarz-Weiß-PDF (z. B. 200 × 200 mm)
-in G-Code für einen Ender 5 Pro mit Marlin um. Text wird dabei in Pfade umgewandelt,
-Kurven werden abgeflacht, und jeder Pfad wird **genau einmal** gezeichnet.
+`pdf2gcode.py` wandelt eine computergenerierte Vektor-PDF (z. B. 200 × 200 mm,
+optional mehrfarbig) in G-Code für einen Ender 5 Pro mit Marlin um. Text wird
+dabei in Pfade umgewandelt, Kurven werden abgeflacht, und jeder Pfad wird
+**genau einmal** gezeichnet. Mehrfarbige PDFs können mit `--color` in eine
+G-Code-Datei pro Farbe aufgeteilt werden.
 Dünne Füllungen wie Handschrift-Buchstaben werden auf Wunsch als **Mittellinie**
 (Skelett) geplottet, damit der Stift nicht außen und innen an jeder Kontur entlangfährt.
 
@@ -44,6 +46,7 @@ Das Skript selbst ist ab Python 3.9 lauffähig, das Projekt pinnt Python 3.15.
 ```bash
 uv run --locked pdf2gcode.py zeichnung.pdf                # -> zeichnung.gcode
 uv run --locked pdf2gcode.py zeichnung.pdf -o plot.gcode --preview
+uv run --locked pdf2gcode.py mehrfarbig.pdf --color black --color red -o plot.gcode
 uv run --locked pdf2gcode.py demo/demo.pdf -o demo/demo.gcode
 ```
 
@@ -54,7 +57,7 @@ lassen sich zusätzlich über Kommandozeilen-Optionen überschreiben.
 
 | Parameter | Bedeutung | Standard |
 |---|---|---|
-| `Z_DRAW` | Z, bei der der Stift das Papier berührt | `0.00` mm |
+| `Z_DRAW` | Z, bei der der Stift das Papier berührt | `-0.10` mm |
 | `Z_LIFT` | Z für alle Verfahrwege (Stift oben) | `1.00` mm (empfohlen: 3–5) |
 | `Z_PRE_HOME` | Bett vor dem Homen absenken (0 = aus) | `5.00` mm |
 | `Z_PARK` | Z am Job-Ende (Stift frei zum Abnehmen) | `50.00` mm |
@@ -70,11 +73,13 @@ lassen sich zusätzlich über Kommandozeilen-Optionen überschreiben.
 | `SCALE`, `OFFSET_X/Y` | Skalierung, Offsets (ohne Zentrierung) | 1.0 / 10 mm |
 | `ROTATE_DEG`, `MIRROR_X` | Drehen / Spiegeln | 0 / aus |
 | `CURVE_TOLERANCE` | max. Abweichung beim Abflachen von Kurven | `0.05` mm |
-| `SIMPLIFY` | Punkte-Reduktion (RDP), 0 = aus | `0.03` mm |
+| `SIMPLIFY` | Punkte-Reduktion (RDP), 0 = aus | `0.01` mm |
 | `ORDER` | Pfadreihenfolge: `nearest` oder `source` | `nearest` |
 | `DEDUPE` | identische Pfade nur einmal zeichnen | an |
 | `HATCH` | Füllungen schraffieren statt nur Umriss | aus |
 | `DASHES` | gestrichelte Linien als Striche | aus (durchgezogen) |
+| `COLORS` | Farben für je eine G-Code-Datei | `[]` (einfarbig) |
+| `COLOR_TOLERANCE` | max. RGB-Abweichung für die Farberkennung | 24 |
 | `ALLOW_OUT_OF_BOUNDS` | Koordinaten außerhalb des Betts erlauben | aus |
 
 ### Kommandozeile (Auszug)
@@ -91,6 +96,7 @@ lassen sich zusätzlich über Kommandozeilen-Optionen überschreiben.
 --pen-width MM         physische Stiftbreite (Centerline + Vorschau)
 --centerline / --no-centerline
 --hatch [MM]           Füllungen schraffieren (Abstand in mm)
+--color [LABEL=]FARBE  eine G-Code-Datei pro Farbe (mehrfach angeben)
 --dashes / --no-dashes
 --no-home              kein G28 (Maschine ist bereits gehomed)
 --park / --no-park     --motors-off (M84 am Ende)
@@ -130,6 +136,54 @@ sonst verlieren würde.
 Für den Plot gilt: `PEN_WIDTH` an die tatsächliche Stiftspitze anpassen (z. B.
 0,3 mm für einen dünnen Fineliner, 0,8 mm für einen Marker). Die Vorschau zeigt
 dann bereits die richtige Strichdicke.
+
+## Mehrfarbige PDFs
+
+Mit `--color` (oder `--colour`) wird für jede angegebene Farbe eine eigene
+G-Code-Datei erzeugt. Die Dateien werden nacheinander mit dem jeweiligen Stift
+gedruckt; da alle Layer dieselbe Platzierung verwenden, entsteht beim
+Übereinanderdrucken wieder das mehrfarbige PDF.
+
+```bash
+uv run --locked pdf2gcode.py zeichnung.pdf \
+  --color black --color red --color '#00a0ff' \
+  -o plot.gcode --preview
+```
+
+Das erzeugt `plot_black.gcode`, `plot_red.gcode` und `plot_00a0ff.gcode`
+(jeweils mit eigener Vorschau). Optional lässt sich der Dateiname mit
+`LABEL=FARBE` selbst festlegen:
+
+```bash
+uv run --locked pdf2gcode.py zeichnung.pdf \
+  --color schwarz=#000000 --color rot=#e4002b -o karte.gcode
+# -> karte_schwarz.gcode, karte_rot.gcode
+```
+
+Alternativ lassen sich die Farben auch oben im Skript setzen:
+`COLORS = ["black", "#e4002b"]`.
+
+Farbspezifikation:
+
+* Hex (`#ff0000`, `#f00`), `rgb(...)` und gängige Namen (`black`, `red`,
+  `green`, `blue`, `yellow`, ...).
+* Die PDF-Farbe wird über ihren RGB-Wert zugeordnet. `COLOR_TOLERANCE` (Standard
+  24) ist die maximal erlaubte Abweichung pro Kanal; exakte Hex-Werte sind am
+  sichersten.
+* Weiß bleibt Papier und wird nicht geplottet. Im Mehrfarben-Modus werden auch
+  helle Farben (z. B. Gelb) gezeichnet, wenn sie explizit angegeben sind.
+* Nicht gewählte Farben werden ignoriert; das Skript gibt aus, wie viele Pfade
+  betroffen waren. Wird keine der gewählten Farben gefunden, listet der Fehler
+  die tatsächlich gefundenen Farben auf.
+
+Die Platzierung (inkl. `TOP_ALIGN`) wird aus **allen** Pfaden der Seite
+berechnet, nicht nur aus der aktuellen Farbe. Dadurch liegen auch separat
+erzeugte Layer exakt übereinander. Jede G-Code-Datei enthält ihren eigenen
+Start-/Homing-Ablauf; das Papier muss zwischen den Farben fixiert bleiben, und
+der neue Stift muss vor dem Start wieder auf dem Papier stehen (`G92 Z0`).
+
+Ohne `--color` bleibt das bisherige Verhalten erhalten: eine einzige G-Code-
+Datei mit allen dunklen Vektoren.
 
 ## Platzierung und Ausrichtung auf dem Bett
 
@@ -274,14 +328,19 @@ besser als positive.
   (Strichdicke ≤ `PEN_WIDTH`) werden zur Mittellinie reduziert. Mit `--hatch`
   (z. B. `--hatch 0.8`) werden breite Füllungen zusätzlich schraffiert – richtig
   auch bei Löchern (Even-Odd-Regel).
-* **Weiße Flächen** werden ignoriert (nur dunkle Konturen werden gezeichnet).
+* **Weiße Flächen** werden ignoriert. Ohne `--color` werden nur dunkle Konturen
+  gezeichnet; mit `--color` werden die explizit gewählten Farben geplottet
+  (auch helle wie Gelb).
+* **Mehrfarbige Vektoren**: mit `--color` entsteht pro Farbe eine eigene
+  G-Code-Datei (siehe Abschnitt „Mehrfarbige PDFs“).
 * **Duplikate**: identische Pfade (z. B. Fill + Stroke derselben Kontur oder
   doppelt gezeichnete Linien) werden erkannt und nur einmal ausgegeben.
 * **Rasterbilder** können nicht geplottet werden – das Skript warnt.
 
 ### Grenzen
 
-* Nur Schwarz-Weiß-Vektoren; Graustufen/Halbton werden als „dunkel“ behandelt.
+* Ohne `--color` nur Schwarz-Weiß-Vektoren; Graustufen/Halbton werden als
+  „dunkel“ behandelt. Mehrfarbige Rasterbilder werden weiterhin nicht geplottet.
 * Die Mittellinien-Erkennung arbeitet mit einem Raster-Skelett; sehr feine
   Details können dadurch leicht geglättet werden. Für exakte Konturen
   `--no-centerline` verwenden.
@@ -294,8 +353,9 @@ besser als positive.
 
 ## Kontrolle vor dem echten Plot
 
-1. **Vorschau** erzeugen: `--preview` schreibt ein SVG mit Zeichenwegen (schwarz)
-   und Verfahrwegen (rot gestrichelt). Das SVG lässt sich im Browser öffnen.
+1. **Vorschau** erzeugen: `--preview` schreibt ein SVG mit Zeichenwegen (in der
+   jeweiligen Farbe, einfarbig schwarz) und Verfahrwegen (rot gestrichelt). Das
+   SVG lässt sich im Browser öffnen.
 2. **Trockenlauf**: `--z-draw 3 --z-lift 6` – der Stift bleibt deutlich über dem
    Papier, alle Wege werden trotzdem abgefahren.
 3. Erst danach mit echtem `Z_DRAW` plotten. Papier mit Klebeband fixieren und
