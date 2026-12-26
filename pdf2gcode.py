@@ -38,7 +38,7 @@ from dataclasses import dataclass, field
 
 # --- Stift / Z-Achse ---------------------------------------------------------
 Z_DRAW = -0.10  # Stift auf dem Papier (Z beim Zeichnen)
-Z_LIFT = 1.00  # Stift angehoben (Z fuer alle Verfahrwege)
+Z_LIFT = 1.50  # Stift angehoben (Z fuer alle Verfahrwege)
 Z_PARK = 50.00  # Stift am Job-Ende anheben (Freigabe zum Abnehmen)
 Z_FEED = 600  # Vorschub fuer Z-Bewegungen (mm/min) -> 10 mm/s
 PEN_DWELL_MS = 0  # optionales Warten nach Stift-Absenken/-Anheben (ms)
@@ -79,7 +79,7 @@ MIRROR_X = False  # horizontal spiegeln (fuer von hinten bedruckte Folien)
 ROTATE_DEG = 0  # 0 / 90 / 180 / 270 Grad drehen
 
 # --- Stiftbreite / Ein-Linien-Text -------------------------------------------
-PEN_WIDTH = 0.5  # physische Strichbreite der Stiftspitze (mm)
+PEN_WIDTH = 1  # physische Strichbreite der Stiftspitze (mm)
 CENTERLINE = True  # duenne Fuellungen (Buchstaben) als Mittellinie plotten
 # Der G-Code kennt keine Strichbreite: eine Bahn ist immer so breit wie die
 # Stiftspitze. PEN_WIDTH steuert die Vorschau und die Centerline-Erkennung.
@@ -954,9 +954,7 @@ class SvgReader:
                 )
 
         if fill_polys:
-            for pl in hatch_polygons(
-                fill_polys, HATCH_SPACING, HATCH_ANGLE, self.tol
-            ):
+            for pl in hatch_polygons(fill_polys, HATCH_SPACING, HATCH_ANGLE, self.tol):
                 pl.color = fill_rgb
                 self.paths.append(pl)
 
@@ -2173,9 +2171,9 @@ def main(argv: list[str] | None = None) -> int:
         if not any(groups):
             found = ", ".join(
                 f"{_rgb_hex(rgb) if rgb else 'ohne Farbe'} ({count})"
-                for rgb, count in sorted(
-                    unmatched.items(), key=lambda item: -item[1]
-                )[:8]
+                for rgb, count in sorted(unmatched.items(), key=lambda item: -item[1])[
+                    :8
+                ]
             )
             raise SystemExit(
                 "Fehler: keine Pfade fuer die gewaehlten Farben gefunden.\n"
@@ -2198,9 +2196,9 @@ def main(argv: list[str] | None = None) -> int:
             "ignoriert: "
             + ", ".join(
                 f"{_rgb_hex(rgb) if rgb else 'ohne Farbe'} ({count})"
-                for rgb, count in sorted(
-                    unmatched.items(), key=lambda item: -item[1]
-                )[:6]
+                for rgb, count in sorted(unmatched.items(), key=lambda item: -item[1])[
+                    :6
+                ]
             )
         )
 
